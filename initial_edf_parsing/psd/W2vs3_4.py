@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 from scipy.signal import welch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
+from plot_caption import PLOT_CAPTIONS, PSD_FIG_DIR, savefig_with_caption
 from reading_working import load_recording
 
 # 1. Load data and annotations (only C3 is read, instead of all 31 channels)
@@ -63,7 +64,7 @@ for i in range(n_epochs):
                 sample_epochs[name] = segment
 
 # 4. Plot PSD Comparison
-plt.figure(figsize=(14, 6))
+fig_psd = plt.figure(figsize=(14, 6))
 
 # Subplot A: Full spectrum on logarithmic scale (0.5 - 25 Hz)
 plt.subplot(1, 2, 1)
@@ -109,7 +110,9 @@ plt.legend()
 plt.grid(True, alpha=0.3)
 
 plt.tight_layout()
-plt.savefig("psd_stage_comparison.png", dpi=150)
+psd_out_path = PSD_FIG_DIR / "psd_stage_comparison.png"
+savefig_with_caption(fig_psd, psd_out_path, *PLOT_CAPTIONS["psd_stage_comparison"], dpi=150)
+print(f"Saved {psd_out_path}")
 
 # 5. Plot Time-Domain Traces
 if sample_epochs:
@@ -129,6 +132,8 @@ if sample_epochs:
 
     axes[-1].set_xlabel("Time (seconds)")
     plt.tight_layout()
-    plt.savefig("traces_stage_comparison.png", dpi=150)
+    traces_out_path = PSD_FIG_DIR / "traces_stage_comparison.png"
+    savefig_with_caption(fig, traces_out_path, *PLOT_CAPTIONS["traces_stage_comparison"], dpi=150)
+    print(f"Saved {traces_out_path}")
 
 plt.show()

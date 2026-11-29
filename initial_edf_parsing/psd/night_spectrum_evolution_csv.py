@@ -1,26 +1,37 @@
 """
-CSV-Backed Full-Night Sleep Spindle & Stage Evolution
-=====================================================
+CSV-Backed Full-Night Sleep Spindle & Slow-Wave Evolution
+=========================================================
 Works purely from pre-extracted CSV files (no raw EDF reading required):
   - Guildford/Bed-Wake_times_25MAY2010_final.csv (Lights-Off / Lights-On windows)
   - outputs/ecg_csv/ecg_analysis_hypno_only_0b_kubios_like.csv (sleep-stage segments)
-  - outputs/spindles_csv/{yasa,bridged,custom}/*.csv (detected sleep spindles)
+  - outputs/spindles_csv/yasa/*.csv (detected sleep spindles)
+  - outputs/slow_waves_csv/*.csv (per-epoch 0.75-4 Hz slow-wave power)
 
-Generates a 4-row figure:
+Discovers all exported CSV recordings and lets you switch interactively across all
+nights (Left/Right or [ / ] keys, or bottom buttons) or batch-export all PNGs with
+`--export-all`.
+
+Generates a 3-row figure per recording:
   1. Hypnogram (W, REM, N1, N2, N3, N4) over the Lights-Off -> Lights-On window.
-  2. CSV Spindle Time-Frequency & Amplitude Map (11-16 Hz), free of raw EEG artifacts.
-  3. Deep Slow-Wave Sleep (N3/N4 %) vs. CSV Spindle Rate (YASA, Bridged, Custom).
-  4. 1st-Half vs. 2nd-Half Sigma Spindle Spectral Profile (11-16 Hz) for BB0008_SP2
-     and averaged across all 14 recordings.
+  2. Slow Waves (0.75-4 Hz power, uV^2) vs. CSV YASA Spindle Rate (spindles/min).
+  3. CSV Sleep Spindle Beat Map (11-16 Hz), rendering each spindle as an amplitude-colored Gaussian glow.
 """
 
+import argparse
 from datetime import datetime
 from pathlib import Path
+import sys
 import matplotlib.pyplot as plt
+from matplotlib.widgets import Button
 import numpy as np
 import pandas as pd
-from scipy.ndimage import gaussian_filter
-from scipy.stats import gaussian_kde
+
+_CORE_DIR = str(Path(__file__).resolve().parents[1] / "core")
+if _CORE_DIR not in sys.path:
+    sys.path.insert(0, _CORE_DIR)
+
+from plot_caption import NIGHT_EVOL_FIG_DIR, csv_evolution_caption, savefig_with_caption
+from spindle_beatmap import build_spindle_beat_map
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BED_WAKE_CSV = PROJECT_ROOT / "Guildford" / "Bed-Wake_times_25MAY2010_final.csv"
@@ -28,13 +39,11 @@ ECG_HYP_CSV = (
     PROJECT_ROOT / "outputs" / "ecg_csv" / "ecg_analysis_hypno_only_0b_kubios_like.csv"
 )
 SPINDLES_CSV_DIR = PROJECT_ROOT / "outputs" / "spindles_csv"
-OUT_FIG_PATH = (
-    PROJECT_ROOT / "outputs" / "figures" / "night_spectrum_evolution_csv.png"
-)
+SLOW_WAVES_CSV_DIR = PROJECT_ROOT / "outputs" / "slow_waves_csv"
+OUT_FIG_PATH = NIGHT_EVOL_FIG_DIR / "night_spectrum_evolution_csv.png"
+OUT_FIG_DIR = NIGHT_EVOL_FIG_DIR / "per_recording"
 
-TARGET_SUBJECT = "BB0008"
-TARGET_SP = 2
-TARGET_STEM = f"{TARGET_SUBJECT}_SP{TARGET_SP}"
+DEFAULT_RECORDING = "BB0008_SP3"
 
 
 def _parse_dt(date_str: str, time_str: str) -> datetime:
@@ -68,14 +77,24 @@ def load_bed_wake_windows(csv_path: Path) -> dict[str, tuple[float, float]]:
     return windows
 
 
-def load_hypnogram_from_ecg_csv(
-    ecg_csv_path: Path, subject: str, sp: int
-) -> np.ndarray:
-    """Reconstructs the 1 Hz Lights-Off -> Lights-On hypnogram from the ECG summary CSV."""
-    df = pd.read_csv(ecg_csv_path, usecols=["subject", "sp", "hypno", "length"])
-    sub = df[(df["subject"] == subject) & (df["sp"] == sp)]
+def discover_csv_recordings() -> list[str]:
+    """Finds all recording stems available in both slow_waves_csv and spindles_csv/yasa."""
+    sw_stems = {p.stem for p in SLOW_WAVES_CSV_DIR.glob("*.csv")}
+    sp_stems = {p.stem for p in (SPINDLES_CSV_DIR / "yasa").glob("*.csv")}
+    stems = sorted(sw_stems & sp_stems)
+    if not stems:
+        raise FileNotFoundError(
+            f"No matching CSV recordings found in {SLOW_WAVES_CSV_DIR} and {SPINDLES_CSV_DIR / 'yasa'}."
+        )
+    return stems
+
+
+def load_hypnogram_from_ecg_csv(ecg_df: pd.DataFrame, stem: str) -> np.ndarray:
+    """Reconstructs the 1 Hz Lights-Off -> Lights-On hypnogram from the preloaded ECG DataFrame."""
+    subj, sp_str = stem.split("_SP")
+    sub = ecg_df[(ecg_df["subject"] == subj) & (ecg_df["sp"] == int(sp_str))]
     if sub.empty:
-        raise ValueError(f"No hypnogram rows for {subject} SP{sp} in {ecg_csv_path}")
+        raise ValueError(f"No hypnogram rows for {stem} in {ECG_HYP_CSV}")
     return np.repeat(
         sub["hypno"].to_numpy(dtype=np.int16), sub["length"].to_numpy(dtype=int)
     )
@@ -92,16 +111,15 @@ def load_spindle_df(csv_path: Path, off_s: float, on_s: float) -> pd.DataFrame:
     return sub
 
 
-def rolling_mean(arr: np.ndarray, win: int = 5) -> np.ndarray:
-    """Centered rolling mean over `win` samples."""
+def rolling_nanmean(arr: np.ndarray, win: int = 5) -> np.ndarray:
+    """Centered rolling mean ignoring NaN values."""
     half = win // 2
-    return np.array(
-        [
-            np.mean(arr[max(0, i - half) : min(len(arr), i + half + 1)])
-            for i in range(len(arr))
-        ],
-        dtype=np.float64,
-    )
+    out = np.full_like(arr, np.nan, dtype=np.float64)
+    for idx in range(len(arr)):
+        chunk = arr[max(0, idx - half) : min(len(arr), idx + half + 1)]
+        if np.any(np.isfinite(chunk)):
+            out[idx] = np.nanmean(chunk)
+    return out
 
 
 def compute_rolling_spindle_rate(
@@ -114,293 +132,223 @@ def compute_rolling_spindle_rate(
         ep_idx = ep_idx[(ep_idx >= 0) & (ep_idx < n_epochs)]
         np.add.at(counts, ep_idx, 1.0)
     rate_per_min = counts * (60.0 / epoch_sec)
-    return rolling_mean(rate_per_min, win=smooth_win)
-
-
-def compute_weighted_freq_profile(
-    df: pd.DataFrame, f_grid: np.ndarray, duration_hours: float
-) -> np.ndarray:
-    """Computes amplitude*duration-weighted spindle density across frequency (uV*s / h / Hz)."""
-    if len(df) < 2 or duration_hours <= 0:
-        return np.zeros_like(f_grid)
-    freqs_hz = df["frequency_Hz"].to_numpy(float)
-    weights = df["amplitude_uV"].to_numpy(float) * df["length_s"].to_numpy(float)
-    valid = np.isfinite(freqs_hz) & np.isfinite(weights) & (weights > 0)
-    if np.sum(valid) < 2:
-        return np.zeros_like(f_grid)
-    kde = gaussian_kde(freqs_hz[valid], weights=weights[valid], bw_method=0.28)
-    return kde(f_grid) * (float(np.sum(weights[valid])) / duration_hours)
+    return rolling_nanmean(rate_per_min, win=smooth_win)
 
 
 def main() -> None:
-    # 1. Load metadata & target recording CSVs
+    parser = argparse.ArgumentParser(
+        description="Interactive CSV-backed sleep spindle & slow-wave evolution viewer."
+    )
+    parser.add_argument(
+        "--recording",
+        default=DEFAULT_RECORDING,
+        help=f"Initial recording stem to display (default: {DEFAULT_RECORDING}).",
+    )
+    parser.add_argument(
+        "--export-all",
+        action="store_true",
+        help="Export PNG figures for all discovered CSV recordings and exit.",
+    )
+    args = parser.parse_args()
+
+    stems = discover_csv_recordings()
     windows = load_bed_wake_windows(BED_WAKE_CSV)
-    if TARGET_STEM not in windows:
-        raise RuntimeError(f"{TARGET_STEM} missing from {BED_WAKE_CSV}")
-    off_s, on_s = windows[TARGET_STEM]
-    sleep_dur_s = on_s - off_s
-    sleep_dur_h = sleep_dur_s / 3600.0
-    mid_hour = sleep_dur_h / 2.0
+    ecg_df = pd.read_csv(ECG_HYP_CSV, usecols=["subject", "sp", "hypno", "length"])
 
-    hyp_1hz = load_hypnogram_from_ecg_csv(ECG_HYP_CSV, TARGET_SUBJECT, TARGET_SP)
+    current_idx = stems.index(args.recording) if args.recording in stems else 0
     epoch_sec = 30
-    n_epochs = len(hyp_1hz) // epoch_sec
-    t_hours = np.arange(n_epochs) * epoch_sec / 3600.0
-    hyp_epochs = hyp_1hz[: n_epochs * epoch_sec : epoch_sec]
 
-    sp_dfs = {
-        det: load_spindle_df(
-            SPINDLES_CSV_DIR / det / f"{TARGET_STEM}.csv", off_s, on_s
-        )
-        for det in ("yasa", "bridged", "custom")
-    }
-    print(
-        f"{TARGET_STEM}: sleep window={sleep_dur_h:.2f}h ({n_epochs} ep) | "
-        f"CSV spindles: YASA={len(sp_dfs['yasa'])}, Bridged={len(sp_dfs['bridged'])}, Custom={len(sp_dfs['custom'])}"
-    )
+    # Reusable figure & 5 persistent axes (avoids twin/colorbar stacking across switches)
+    fig = plt.figure(figsize=(14, 9.3))
+    gs = fig.add_gridspec(3, 1, height_ratios=[0.85, 1.35, 1.55], hspace=0.38)
+    fig.subplots_adjust(left=0.07, right=0.92, top=0.94, bottom=0.105)
 
-    # 2. Compute SWS fraction & spindle rates
-    sws_1hz = np.isin(hyp_1hz[: n_epochs * epoch_sec], [3, 4]).astype(float)
-    sws_ep_pct = sws_1hz.reshape(n_epochs, epoch_sec).mean(axis=1) * 100.0
-    sws_smooth_pct = rolling_mean(sws_ep_pct, win=5)
+    ax_hyp = fig.add_subplot(gs[0])
+    ax_sw = fig.add_subplot(gs[1], sharex=ax_hyp)
+    ax_sp = ax_sw.twinx()
+    ax_beat = fig.add_subplot(gs[2], sharex=ax_hyp)
 
-    rates = {
-        det: compute_rolling_spindle_rate(df, n_epochs, epoch_sec=epoch_sec, smooth_win=5)
-        for det, df in sp_dfs.items()
-    }
+    # Bottom interactive buttons
+    btn_prev = Button(plt.axes([0.33, 0.012, 0.10, 0.034]), "◀ Prev Rec", color="#e2e8f0")
+    btn_next = Button(plt.axes([0.44, 0.012, 0.10, 0.034]), "Next Rec ▶", color="#e2e8f0")
+    btn_save = Button(plt.axes([0.55, 0.012, 0.10, 0.034]), "Save PNG", color="#fde68a")
+    btn_axes = [btn_prev.ax, btn_next.ax, btn_save.ax]
 
-    # 3. 1st-half vs. 2nd-half Sigma spindle spectral profile (target & all 14 recordings)
-    f_grid = np.linspace(11.0, 16.0, 201)
-    yasa_target = sp_dfs["yasa"]
-    half_h = sleep_dur_h / 2.0
-    prof_1st = compute_weighted_freq_profile(
-        yasa_target[yasa_target["t_hour"] < half_h], f_grid, half_h
-    )
-    prof_2nd = compute_weighted_freq_profile(
-        yasa_target[yasa_target["t_hour"] >= half_h], f_grid, half_h
-    )
-    peak_f_1st = float(f_grid[np.argmax(prof_1st)])
-    peak_f_2nd = float(f_grid[np.argmax(prof_2nd)])
-
-    all_yasa_csvs = sorted((SPINDLES_CSV_DIR / "yasa").glob("*.csv"))
-    all_prof_1st, all_prof_2nd = [], []
-    for csv_path in all_yasa_csvs:
-        stem = csv_path.stem
+    def render_recording(rec_idx: int) -> str:
+        stem = stems[rec_idx]
         if stem not in windows:
-            continue
-        w_off, w_on = windows[stem]
-        w_half_h = (w_on - w_off) / 7200.0
-        df_rec = load_spindle_df(csv_path, w_off, w_on)
-        all_prof_1st.append(
-            compute_weighted_freq_profile(
-                df_rec[df_rec["t_hour"] < w_half_h], f_grid, w_half_h
-            )
+            raise RuntimeError(f"{stem} missing from {BED_WAKE_CSV}")
+        off_s, on_s = windows[stem]
+        sleep_dur_h = (on_s - off_s) / 3600.0
+        mid_hour = sleep_dur_h / 2.0
+
+        df_sw = pd.read_csv(SLOW_WAVES_CSV_DIR / f"{stem}.csv")
+        slow_wave_power = df_sw["slow_wave_uV2"].to_numpy(dtype=float)
+
+        hyp_1hz = load_hypnogram_from_ecg_csv(ecg_df, stem)
+        n_epochs = min(len(hyp_1hz) // epoch_sec, len(slow_wave_power))
+        t_hours = np.arange(n_epochs) * epoch_sec / 3600.0
+        hyp_epochs = hyp_1hz[: n_epochs * epoch_sec : epoch_sec]
+        slow_wave_power = slow_wave_power[:n_epochs]
+
+        yasa_target = load_spindle_df(
+            SPINDLES_CSV_DIR / "yasa" / f"{stem}.csv", off_s, on_s
         )
-        all_prof_2nd.append(
-            compute_weighted_freq_profile(
-                df_rec[df_rec["t_hour"] >= w_half_h], f_grid, w_half_h
-            )
+        slow_wave_smooth = rolling_nanmean(slow_wave_power, win=5)
+        yasa_rate = compute_rolling_spindle_rate(
+            yasa_target, n_epochs, epoch_sec=epoch_sec, smooth_win=5
         )
 
-    arr_1st = np.vstack(all_prof_1st)
-    arr_2nd = np.vstack(all_prof_2nd)
-    mean_1st = np.mean(arr_1st, axis=0)
-    mean_2nd = np.mean(arr_2nd, axis=0)
-    sem_1st = np.std(arr_1st, axis=0, ddof=1) / np.sqrt(len(arr_1st))
-    sem_2nd = np.std(arr_2nd, axis=0, ddof=1) / np.sqrt(len(arr_2nd))
-    all_peak_1st = float(f_grid[np.argmax(mean_1st)])
-    all_peak_2nd = float(f_grid[np.argmax(mean_2nd)])
+        t_vals = yasa_target["t_hour"].to_numpy(float)
+        f_vals = yasa_target["frequency_Hz"].to_numpy(float)
+        amp_vals = yasa_target["amplitude_uV"].to_numpy(float)
+        beat_map = build_spindle_beat_map(t_vals, f_vals, amp_vals, t_max_h=sleep_dur_h)
+        vmax_amp = float(np.percentile(amp_vals, 98)) if len(amp_vals) else 1.0
 
+        # Clear persistent axes before redrawing
+        ax_hyp.cla()
+        ax_sw.cla()
+        ax_sp.cla()
+        ax_sp.patch.set_visible(False)
+        ax_sp.xaxis.set_visible(False)
+        ax_sp.yaxis.set_label_position("right")
+        ax_sp.yaxis.tick_right()
+        ax_beat.cla()
+
+        # Row 1: Hypnogram (Guildford codes: 5=Wake, 0=REM, 1=N1, 2=N2, 3=N3, 4=N4)
+        stage_to_y = {5: 0.0, 0: 1.0, 1: 2.0, 2: 3.0, 3: 4.0, 4: 5.0}
+        hyp_plot = np.full(len(hyp_epochs), np.nan, dtype=float)
+        for code, y_val in stage_to_y.items():
+            hyp_plot[hyp_epochs == code] = y_val
+        ax_hyp.step(t_hours, hyp_plot, where="post", color="#222222", linewidth=1.2)
+        ax_hyp.axvline(mid_hour, color="#555555", linestyle="--", linewidth=1.1, alpha=0.8)
+        ax_hyp.set_yticks([0, 1, 2, 3, 4, 5])
+        ax_hyp.set_yticklabels(["W", "REM", "N1", "N2", "N3", "N4"], fontsize=8.5)
+        ax_hyp.set_ylim(-0.4, 5.4)
+        ax_hyp.invert_yaxis()
+        ax_hyp.set_xlim(0, sleep_dur_h)
+        ax_hyp.set_ylabel("Stage")
+        ax_hyp.set_title(
+            f"[{rec_idx + 1}/{len(stems)}] {stem} (C3) — CSV-Backed Full-Night Spindle & Slow-Wave Evolution",
+            fontsize=12,
+            fontweight="bold",
+        )
+        ax_hyp.grid(True, linestyle="--", alpha=0.3)
+        ax_hyp.tick_params(labelbottom=False)
+
+        # Row 2: Slow Waves (0.75-4 Hz) vs. CSV Spindle Rate (spindles/min)
+        l1 = ax_sw.plot(
+            t_hours,
+            slow_wave_smooth,
+            color="#1f77b4",
+            linewidth=1.6,
+            label="Slow Waves (0.75–4 Hz, 2.5m avg)",
+        )
+        l2 = ax_sp.plot(
+            t_hours,
+            yasa_rate,
+            color="#ff7f0e",
+            linewidth=1.6,
+            label="YASA Spindles (/min, 2.5m avg)",
+        )
+        ax_sw.axvline(mid_hour, color="#555555", linestyle="--", linewidth=1.1, alpha=0.8)
+        ax_sw.set_ylabel(r"Slow Waves 0.75–4 Hz ($\mu V^2$)", color="#1f77b4")
+        ax_sp.set_ylabel("Spindle Rate (spindles / min)", color="#ff7f0e")
+        ax_sw.tick_params(axis="y", colors="#1f77b4")
+        ax_sp.tick_params(axis="y", colors="#ff7f0e")
+        ax_sw.tick_params(labelbottom=False)
+        ax_sw.set_title(
+            "Slow Waves (0.75–4 Hz) vs. CSV Sleep Spindle Rate (YASA, 2.5-min avg)",
+            fontsize=10.5,
+            fontweight="bold",
+        )
+        ax_sw.grid(True, linestyle="--", alpha=0.3)
+        lines = l1 + l2
+        labels = [ln.get_label() for ln in lines]
+        ax_sw.legend(lines, labels, loc="upper right", fontsize=8.5, ncol=2)
+
+        # Row 3: CSV Sleep Spindle Beat Map (11-16 Hz)
+        im_beat = ax_beat.imshow(
+            beat_map,
+            origin="lower",
+            aspect="auto",
+            extent=[0.0, sleep_dur_h, 10.75, 16.25],
+            cmap="inferno",
+            vmin=0.0,
+            vmax=vmax_amp,
+            interpolation="bilinear",
+        )
+        ax_beat.axvline(mid_hour, color="white", linestyle="--", linewidth=1.1, alpha=0.75)
+        ax_beat.grid(True, axis="y", color="white", linestyle=":", alpha=0.22)
+        ax_beat.set_ylabel("Spindle Freq (Hz)")
+        ax_beat.set_xlabel("Time from Lights-Off (hours)")
+        ax_beat.tick_params(labelbottom=True)
+        ax_beat.set_title(
+            f"CSV Sleep Spindle Beat Map (11–16 Hz, n={len(yasa_target)} YASA spindles)",
+            fontsize=10.5,
+            fontweight="bold",
+        )
+        cax_beat = ax_beat.inset_axes([1.01, 0.0, 0.014, 1.0])
+        cbar = fig.colorbar(im_beat, cax=cax_beat)
+        cbar.set_label("Amplitude (µV)", fontsize=8.5)
+
+        print(
+            f"[{rec_idx + 1}/{len(stems)}] {stem}: sleep window={sleep_dur_h:.2f}h "
+            f"({n_epochs} ep) | YASA CSV spindles={len(yasa_target)}"
+        )
+        fig.canvas.draw_idle()
+        return stem
+
+    def save_fig(out_path: Path, stem: str) -> None:
+        for ax_b in btn_axes:
+            ax_b.set_visible(False)
+        fig.subplots_adjust(bottom=0.07)
+        savefig_with_caption(fig, out_path, *csv_evolution_caption(stem), dpi=150)
+        fig.subplots_adjust(bottom=0.105)
+        for ax_b in btn_axes:
+            ax_b.set_visible(True)
+        fig.canvas.draw_idle()
+
+    def step_recording(delta: int) -> None:
+        nonlocal current_idx
+        current_idx = (current_idx + delta) % len(stems)
+        render_recording(current_idx)
+
+    def save_current_png(_event=None) -> None:
+        stem = stems[current_idx]
+        per_rec_path = OUT_FIG_DIR / f"{stem}.png"
+        save_fig(per_rec_path, stem)
+        save_fig(OUT_FIG_PATH, stem)
+        print(f"Saved {per_rec_path} and {OUT_FIG_PATH}")
+
+    def on_key(event) -> None:
+        if event.key in ("right", "d", "]"):
+            step_recording(1)
+        elif event.key in ("left", "a", "["):
+            step_recording(-1)
+        elif event.key in ("s", "S"):
+            save_current_png()
+
+    if args.export_all:
+        for i in range(len(stems)):
+            stem = render_recording(i)
+            out_file = OUT_FIG_DIR / f"{stem}.png"
+            save_fig(out_file, stem)
+            if i == current_idx:
+                save_fig(OUT_FIG_PATH, stem)
+        print(f"Exported all {len(stems)} PNG figures to {OUT_FIG_DIR}")
+        return
+
+    btn_prev.on_clicked(lambda _: step_recording(-1))
+    btn_next.on_clicked(lambda _: step_recording(1))
+    btn_save.on_clicked(save_current_png)
+    fig.canvas.mpl_connect("key_press_event", on_key)
+
+    active_stem = render_recording(current_idx)
+    save_fig(OUT_FIG_PATH, active_stem)
     print(
-        f"{TARGET_STEM} YASA Sigma peak: 1st={peak_f_1st:.2f} Hz, 2nd={peak_f_2nd:.2f} Hz | "
-        f"All {len(arr_1st)} recordings: 1st={all_peak_1st:.2f} Hz, 2nd={all_peak_2nd:.2f} Hz"
+        f"Saved {OUT_FIG_PATH}. Controls: Left/Right (or [ / ]) to switch across {len(stems)} recordings, S to save."
     )
-
-    # 4. Build 4-row figure
-    fig = plt.figure(figsize=(14, 11.5))
-    gs = fig.add_gridspec(
-        4, 2, height_ratios=[0.85, 1.75, 1.30, 1.55], hspace=0.42, wspace=0.22
-    )
-
-    # Row 1: Hypnogram (Guildford codes: 5=Wake, 0=REM, 1=N1, 2=N2, 3=N3, 4=N4)
-    ax_hyp = fig.add_subplot(gs[0, :])
-    stage_to_y = {5: 0.0, 0: 1.0, 1: 2.0, 2: 3.0, 3: 4.0, 4: 5.0}
-    hyp_plot = np.full(len(hyp_epochs), np.nan, dtype=float)
-    for code, y_val in stage_to_y.items():
-        hyp_plot[hyp_epochs == code] = y_val
-    ax_hyp.step(t_hours, hyp_plot, where="post", color="#222222", linewidth=1.2)
-    ax_hyp.axvline(mid_hour, color="#555555", linestyle="--", linewidth=1.1, alpha=0.8)
-    ax_hyp.set_yticks([0, 1, 2, 3, 4, 5])
-    ax_hyp.set_yticklabels(["W", "REM", "N1", "N2", "N3", "N4"], fontsize=8.5)
-    ax_hyp.set_ylim(-0.4, 5.4)
-    ax_hyp.invert_yaxis()
-    ax_hyp.set_xlim(0, sleep_dur_h)
-    ax_hyp.set_ylabel("Stage")
-    ax_hyp.set_title(
-        f"{TARGET_STEM} (C3) — CSV-Backed Full-Night Spindle & Stage Evolution",
-        fontsize=12,
-        fontweight="bold",
-    )
-    ax_hyp.grid(True, linestyle="--", alpha=0.3)
-
-    # Row 2: CSV Spindle Time-Frequency & Amplitude Map (11-16 Hz)
-    ax_map = fig.add_subplot(gs[1, :], sharex=ax_hyp)
-    t_edges = np.linspace(0.0, sleep_dur_h, 281)  # ~2-min bins
-    f_edges = np.linspace(10.75, 16.25, 23)       # 0.25 Hz bins
-    grid_vals = np.zeros((len(t_edges) - 1, len(f_edges) - 1), dtype=np.float64)
-
-    t_vals = yasa_target["t_hour"].to_numpy(float)
-    f_vals = yasa_target["frequency_Hz"].to_numpy(float)
-    amp_vals = yasa_target["amplitude_uV"].to_numpy(float)
-    dur_vals = yasa_target["length_s"].to_numpy(float)
-
-    t_bin = np.clip(np.digitize(t_vals, t_edges) - 1, 0, len(t_edges) - 2)
-    f_bin = np.clip(np.digitize(f_vals, f_edges) - 1, 0, len(f_edges) - 2)
-    np.add.at(grid_vals, (t_bin, f_bin), amp_vals * dur_vals)
-    grid_smooth = gaussian_filter(grid_vals, sigma=(1.1, 0.8))
-
-    ax_map.pcolormesh(
-        t_edges,
-        f_edges,
-        grid_smooth.T,
-        shading="flat",
-        cmap="PuBu",
-        alpha=0.85,
-    )
-    vmin_amp, vmax_amp = np.percentile(amp_vals, [5, 95])
-    sc = ax_map.scatter(
-        t_vals,
-        f_vals,
-        c=amp_vals,
-        s=14 + 12 * np.clip(dur_vals, 0.4, 2.5),
-        cmap="plasma",
-        vmin=vmin_amp,
-        vmax=vmax_amp,
-        edgecolors="black",
-        linewidths=0.35,
-        alpha=0.9,
-        zorder=3,
-    )
-    ax_map.axvline(mid_hour, color="#444444", linestyle="--", linewidth=1.1, alpha=0.8)
-    ax_map.set_ylim(10.75, 16.25)
-    ax_map.set_ylabel("Spindle Freq (Hz)")
-    ax_map.set_title(
-        f"CSV Spindle Time–Frequency & Amplitude Map (11–16 Hz, n={len(yasa_target)} YASA spindles)",
-        fontsize=10.5,
-        fontweight="bold",
-    )
-    ax_map.grid(True, linestyle="--", alpha=0.3)
-    cax = ax_map.inset_axes([1.01, 0.0, 0.014, 1.0])
-    cbar = fig.colorbar(sc, cax=cax)
-    cbar.set_label("Amplitude (µV)", fontsize=8.5)
-
-    # Row 3: Deep Slow-Wave Sleep (N3/N4 %) vs. CSV Spindle Rate
-    ax_sws = fig.add_subplot(gs[2, :], sharex=ax_hyp)
-    ax_rate = ax_sws.twinx()
-
-    l_sws = ax_sws.fill_between(
-        t_hours,
-        0,
-        sws_smooth_pct,
-        color="#1f77b4",
-        alpha=0.22,
-        label="Slow-Wave Sleep N3/N4 (%)",
-    )
-    ax_sws.plot(t_hours, sws_smooth_pct, color="#1f77b4", linewidth=1.1, alpha=0.75)
-
-    l_yasa = ax_rate.plot(
-        t_hours, rates["yasa"], color="#d62728", linewidth=1.6, label="YASA Rate (/min)"
-    )
-    l_br = ax_rate.plot(
-        t_hours, rates["bridged"], color="#2ca02c", linewidth=1.3, alpha=0.85, label="Bridged Rate (/min)"
-    )
-    l_cu = ax_rate.plot(
-        t_hours, rates["custom"], color="#ff7f0e", linewidth=1.2, alpha=0.85, label="Custom Rate (/min)"
-    )
-    ax_sws.axvline(mid_hour, color="#555555", linestyle="--", linewidth=1.1, alpha=0.8)
-    ax_sws.set_ylim(0, 108)
-    ax_sws.set_ylabel("Slow-Wave Sleep N3/N4 (%)", color="#1f77b4")
-    ax_rate.set_ylabel("Spindle Rate (events / min)", color="#222222")
-    ax_sws.tick_params(axis="y", colors="#1f77b4")
-    ax_sws.set_xlabel("Time from Lights-Off (hours)")
-    ax_sws.set_title(
-        "Slow-Wave Sleep (N3/N4) vs. Sigma Spindle Rate (2.5-min rolling window)",
-        fontsize=10.5,
-        fontweight="bold",
-    )
-    ax_sws.grid(True, linestyle="--", alpha=0.3)
-    handles = [l_sws] + l_yasa + l_br + l_cu
-    labels = [h.get_label() for h in handles]
-    ax_sws.legend(handles, labels, loc="upper right", fontsize=8.2, ncol=4)
-
-    # Row 4a: Target recording 1st vs. 2nd half Sigma profile
-    ax_p1 = fig.add_subplot(gs[3, 0])
-    ax_p1.plot(
-        f_grid,
-        prof_1st,
-        color="#1f77b4",
-        linewidth=2.2,
-        label=f"1st Half (peak {peak_f_1st:.2f} Hz)",
-    )
-    ax_p1.plot(
-        f_grid,
-        prof_2nd,
-        color="#d62728",
-        linewidth=2.2,
-        label=f"2nd Half (peak {peak_f_2nd:.2f} Hz)",
-    )
-    ax_p1.axvline(peak_f_1st, color="#1f77b4", linestyle="--", linewidth=1.1, alpha=0.75)
-    ax_p1.axvline(peak_f_2nd, color="#d62728", linestyle="--", linewidth=1.1, alpha=0.75)
-    ax_p1.set_xlim(11.0, 16.0)
-    ax_p1.set_xlabel("Spindle Frequency (Hz)")
-    ax_p1.set_ylabel(r"Weighted Density ($\mu V\cdot s\ /\ h\ /\ Hz$)")
-    ax_p1.set_title(
-        f"{TARGET_STEM}: 1st Half vs. 2nd Half Sigma Spindles",
-        fontsize=10.5,
-        fontweight="bold",
-    )
-    ax_p1.grid(True, linestyle="--", alpha=0.3)
-    ax_p1.legend(loc="upper left", fontsize=8.5)
-
-    # Row 4b: All 14 recordings 1st vs. 2nd half Sigma profile
-    ax_p2 = fig.add_subplot(gs[3, 1])
-    ax_p2.plot(
-        f_grid,
-        mean_1st,
-        color="#1f77b4",
-        linewidth=2.2,
-        label=f"1st Half Mean (peak {all_peak_1st:.2f} Hz)",
-    )
-    ax_p2.fill_between(
-        f_grid, mean_1st - sem_1st, mean_1st + sem_1st, color="#1f77b4", alpha=0.15
-    )
-    ax_p2.plot(
-        f_grid,
-        mean_2nd,
-        color="#d62728",
-        linewidth=2.2,
-        label=f"2nd Half Mean (peak {all_peak_2nd:.2f} Hz)",
-    )
-    ax_p2.fill_between(
-        f_grid, mean_2nd - sem_2nd, mean_2nd + sem_2nd, color="#d62728", alpha=0.15
-    )
-    ax_p2.axvline(all_peak_1st, color="#1f77b4", linestyle="--", linewidth=1.1, alpha=0.75)
-    ax_p2.axvline(all_peak_2nd, color="#d62728", linestyle="--", linewidth=1.1, alpha=0.75)
-    ax_p2.set_xlim(11.0, 16.0)
-    ax_p2.set_xlabel("Spindle Frequency (Hz)")
-    ax_p2.set_ylabel(r"Weighted Density ($\mu V\cdot s\ /\ h\ /\ Hz$)")
-    ax_p2.set_title(
-        f"All {len(arr_1st)} Recordings (YASA CSV): 1st Half vs. 2nd Half (±SEM)",
-        fontsize=10.5,
-        fontweight="bold",
-    )
-    ax_p2.grid(True, linestyle="--", alpha=0.3)
-    ax_p2.legend(loc="upper left", fontsize=8.5)
-
-    OUT_FIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fig.subplots_adjust(left=0.07, right=0.92, top=0.95, bottom=0.06)
-    fig.savefig(OUT_FIG_PATH, dpi=150)
-    print(f"Saved figure to {OUT_FIG_PATH}")
     plt.show()
 
 

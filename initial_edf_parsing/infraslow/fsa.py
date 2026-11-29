@@ -15,6 +15,7 @@ _PKG_DIR = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(_PKG_DIR / "core"), str(_PKG_DIR / "spindles")]
 
 from infraslow import compute_eip
+from plot_caption import INFRASLOW_FIG_DIR, PLOT_CAPTIONS, savefig_with_caption
 from reading_working import edf_files, load_recording
 from spindles import detect_yasa_spindles
 
@@ -109,6 +110,7 @@ ax_avg.grid(True, which="both", linestyle="--", alpha=0.3)
 ax_avg.legend(loc="lower left")
 
 plt.tight_layout()
-plt.savefig("fig5_reproduction.png", dpi=150)
-print("Saved fig5_reproduction.png")
+out_path = INFRASLOW_FIG_DIR / "fig5_reproduction.png"
+savefig_with_caption(fig, out_path, *PLOT_CAPTIONS["fig5_reproduction"], dpi=150)
+print(f"Saved {out_path}")
 plt.show()

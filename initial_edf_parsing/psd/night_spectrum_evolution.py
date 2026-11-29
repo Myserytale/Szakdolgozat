@@ -6,8 +6,8 @@ and visualizes:
 1. Hypnogram (Wake, REM, N1, N2, N3, N4).
 2. Full-night spectrogram (0.5-20 Hz, dB scale), interpolating only short (<=2 epoch)
    artifact gaps and masking extended Wake/movement blocks in neutral dark gray.
-3. Slow Waves (0.75-4 Hz) vs. Sigma Spindles (11-16 Hz) across the night.
-4. 1st-half vs. 2nd-half clean NREM2 PSD comparison (0.5-25 Hz log & 8-20 Hz zoomed Sigma).
+3. Slow Waves (0.75-4 Hz power, uV^2) vs. YASA Sleep Spindles (spindles/min) across the night.
+4. Sleep Spindle Beat Map (11-16 Hz), lighting up each spindle as a narrow glowing pulse.
 """
 
 from datetime import datetime
@@ -17,11 +17,16 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.signal import welch
 
-_CORE_DIR = Path(__file__).resolve().parents[1] / "core"
-if str(_CORE_DIR) not in sys.path:
-    sys.path.insert(0, str(_CORE_DIR))
+_PKG_DIR = Path(__file__).resolve().parents[1]
+for _sub in ("core", "spindles"):
+    _p = str(_PKG_DIR / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from reading_working import DATA_DIR, PROJECT_ROOT, load_recording
+from plot_caption import NIGHT_EVOL_FIG_DIR, PLOT_CAPTIONS, savefig_with_caption
+from reading_working import DATA_DIR, load_recording
+from spindle_beatmap import build_spindle_beat_map
+from spindles import detect_yasa_spindles
 
 # ==============================================================================
 # 1. Settings & Load Data (Cropped to Lights-Off -> Lights-On)
@@ -100,6 +105,11 @@ off_s, on_s = get_sleep_window_sec(
 first_sample = max(0, int(round(off_s * fs)))
 last_sample = min(len(signal), int(round(on_s * fs)))
 
+print("Detecting YASA sleep spindles...")
+yasa_spindles = detect_yasa_spindles(
+    signal, fs, hypnogram, artefacts, art_idx, stage_code=(2, 3, 4)
+)
+
 signal = signal[first_sample:last_sample]
 hypnogram = hypnogram[first_sample:last_sample]
 art_mask = art_mask[first_sample:last_sample]
@@ -111,10 +121,9 @@ step = nperseg // 2  # 50% overlap between 4s sub-windows
 freqs = np.fft.rfftfreq(nperseg, 1.0 / fs)
 
 # ==============================================================================
-# 2. Epoch-Wise Welch PSD Across the Sleep Window
+# 2. Epoch-Wise Welch PSD & Spindle Rate Across the Sleep Window
 # ==============================================================================
 Sxx_spec = np.full((n_epochs, len(freqs)), np.nan, dtype=np.float64)
-Sxx_clean = np.full((n_epochs, len(freqs)), np.nan, dtype=np.float64)
 hyp_epochs = hypnogram[: n_epochs * epoch_len : epoch_len].astype(float)
 
 for ep in range(n_epochs):
@@ -140,19 +149,8 @@ for ep in range(n_epochs):
     if sub_psds:
         Sxx_spec[ep] = np.mean(sub_psds, axis=0)
 
-    if not np.any(art_mask[s:e]):
-        _, Sxx_clean[ep] = welch(
-            signal[s:e],
-            fs=fs,
-            window="hann",
-            nperseg=nperseg,
-            noverlap=step,
-            scaling="density",
-        )
-
 t_hours = np.arange(n_epochs) * epoch_sec / 3600.0
 valid_spec = ~np.isnan(Sxx_spec[:, 0])
-valid_clean = ~np.isnan(Sxx_clean[:, 0])
 
 if not np.any(valid_spec):
     raise RuntimeError("No clean 4s sub-windows found in the sleep window.")
@@ -166,65 +164,54 @@ n_masked_long = int(np.sum(~interp_valid))
 print(
     f"Sleep window ({off_s:.0f}-{on_s:.0f}s): {int(np.sum(valid_spec))}/{n_epochs} epochs "
     f"with clean sub-windows, {n_short_filled} short-gap epochs interpolated, "
-    f"{n_masked_long} extended artifact epochs masked; strictly clean epochs: {int(np.sum(valid_clean))}."
+    f"{n_masked_long} extended artifact epochs masked."
 )
 
-# Slow-wave and Sigma/Spindle band powers across the night
+# Slow-wave band power (0.75-4 Hz) and YASA spindle rate (spindles/min) across the night
 slow_wave_mask = (freqs >= 0.75) & (freqs <= 4.0)
-sigma_mask = (freqs >= 11.0) & (freqs <= 16.0)
 slow_wave_power = np.full(n_epochs, np.nan, dtype=np.float64)
-sigma_power = np.full(n_epochs, np.nan, dtype=np.float64)
 slow_wave_power[interp_valid] = np.trapezoid(
     Sxx_short_interp[interp_valid][:, slow_wave_mask], freqs[slow_wave_mask], axis=1
 )
-sigma_power[interp_valid] = np.trapezoid(
-    Sxx_short_interp[interp_valid][:, sigma_mask], freqs[sigma_mask], axis=1
-)
-
 slow_wave_smooth = rolling_nanmean(slow_wave_power, win=5)
-sigma_smooth = rolling_nanmean(sigma_power, win=5)
 
-# Clean NREM2 PSD comparison: 1st half vs. 2nd half of the sleep window
-mid_ep = n_epochs // 2
-mid_hour = t_hours[mid_ep]
-n2_first = (hyp_epochs[:mid_ep] == 2) & valid_clean[:mid_ep]
-n2_second = (hyp_epochs[mid_ep:] == 2) & valid_clean[mid_ep:]
+spindle_counts = np.zeros(n_epochs, dtype=np.float64)
+sp_t_list: list[float] = []
+sp_f_list: list[float] = []
+sp_a_list: list[float] = []
+for sp in yasa_spindles:
+    mid_s = 0.5 * (sp["start"] + sp["end"]) / fs
+    if off_s <= mid_s <= on_s:
+        ep_idx = int(np.floor((mid_s - off_s) / epoch_sec))
+        if 0 <= ep_idx < n_epochs:
+            spindle_counts[ep_idx] += 1.0
+        sp_t_list.append((mid_s - off_s) / 3600.0)
+        sp_f_list.append(float(sp["freq"]))
+        sp_a_list.append(float(sp["peak_amp"]))
 
-n_n2_first = int(np.sum(n2_first))
-n_n2_second = int(np.sum(n2_second))
-if n_n2_first == 0 or n_n2_second == 0:
-    raise RuntimeError(
-        f"Need clean NREM2 epochs in both halves (1st={n_n2_first}, 2nd={n_n2_second})."
-    )
+sp_t_hours = np.asarray(sp_t_list, dtype=np.float64)
+sp_freqs = np.asarray(sp_f_list, dtype=np.float64)
+sp_amps = np.asarray(sp_a_list, dtype=np.float64)
 
-psd_1st = np.mean(Sxx_clean[:mid_ep][n2_first], axis=0)
-psd_2nd = np.mean(Sxx_clean[mid_ep:][n2_second], axis=0)
+spindle_rate = spindle_counts * (60.0 / epoch_sec)
+spindle_rate_smooth = rolling_nanmean(spindle_rate, win=5)
+print(f"Detected {int(np.sum(spindle_counts))} clean YASA spindles in sleep window (N2-N4).")
 
-sigma_f = freqs[sigma_mask]
-peak_f_1st = float(sigma_f[np.argmax(psd_1st[sigma_mask])])
-peak_p_1st = float(np.max(psd_1st[sigma_mask]))
-peak_f_2nd = float(sigma_f[np.argmax(psd_2nd[sigma_mask])])
-peak_p_2nd = float(np.max(psd_2nd[sigma_mask]))
-
-print(
-    f"1st half clean NREM2 (n={n_n2_first}): Sigma peak = {peak_f_1st:.2f} Hz "
-    f"({peak_p_1st:.2f} uV^2/Hz)"
+beat_map = build_spindle_beat_map(
+    sp_t_hours, sp_freqs, sp_amps, t_max_h=float(t_hours[-1])
 )
-print(
-    f"2nd half clean NREM2 (n={n_n2_second}): Sigma peak = {peak_f_2nd:.2f} Hz "
-    f"({peak_p_2nd:.2f} uV^2/Hz)"
-)
+vmax_amp = float(np.percentile(sp_amps, 98)) if len(sp_amps) else 1.0
+
+mid_hour = t_hours[n_epochs // 2]
 
 # ==============================================================================
 # 3. 4-Row Visualization
 # ==============================================================================
-fig = plt.figure(figsize=(14, 11.5))
-gs = fig.add_gridspec(
-    4, 2, height_ratios=[0.85, 1.75, 1.30, 1.55], hspace=0.40, wspace=0.22
-)
+fig = plt.figure(figsize=(14, 10.8))
+gs = fig.add_gridspec(4, 1, height_ratios=[0.85, 1.70, 1.30, 1.45], hspace=0.38)
 
 # Row 1: Hypnogram (Guildford codes: 5=Wake, 0=REM, 1=N1, 2=N2, 3=N3, 4=N4)
-ax_hyp = fig.add_subplot(gs[0, :])
+ax_hyp = fig.add_subplot(gs[0])
 stage_to_y = {5: 0.0, 0: 1.0, 1: 2.0, 2: 3.0, 3: 4.0, 4: 5.0}
 hyp_plot = np.full(len(hyp_epochs), np.nan, dtype=float)
 for code, y_val in stage_to_y.items():
@@ -246,7 +233,7 @@ ax_hyp.set_ylabel("Stage")
 ax_hyp.grid(True, linestyle="--", alpha=0.3)
 
 # Row 2: Clean Spectrogram (0.5-20 Hz, dB; extended artifact blocks masked dark gray)
-ax_spec = fig.add_subplot(gs[1, :], sharex=ax_hyp)
+ax_spec = fig.add_subplot(gs[1], sharex=ax_hyp)
 spec_mask = (freqs >= 0.5) & (freqs <= 20.0)
 spec_freqs = freqs[spec_mask]
 Sxx_db = np.full((n_epochs, int(np.sum(spec_mask))), np.nan, dtype=np.float64)
@@ -281,9 +268,9 @@ cax = ax_spec.inset_axes([1.01, 0.0, 0.014, 1.0])
 cbar = fig.colorbar(pcm, cax=cax)
 cbar.set_label(r"PSD (dB $\mu V^2 / Hz$)", fontsize=8.5)
 
-# Row 3: Slow Waves (0.75-4 Hz) vs. Sigma Spindles (11-16 Hz)
-ax_sw = fig.add_subplot(gs[2, :], sharex=ax_hyp)
-ax_sig = ax_sw.twinx()
+# Row 3: Slow Waves (0.75-4 Hz) vs. YASA Spindle Rate (spindles/min)
+ax_sw = fig.add_subplot(gs[2], sharex=ax_hyp)
+ax_sp = ax_sw.twinx()
 
 l1 = ax_sw.plot(
     t_hours,
@@ -292,21 +279,20 @@ l1 = ax_sw.plot(
     linewidth=1.6,
     label="Slow Waves (0.75–4 Hz, 2.5m avg)",
 )
-l2 = ax_sig.plot(
+l2 = ax_sp.plot(
     t_hours,
-    sigma_smooth,
+    spindle_rate_smooth,
     color="#ff7f0e",
     linewidth=1.6,
-    label="Sigma Spindles (11–16 Hz, 2.5m avg)",
+    label="YASA Spindles (/min, 2.5m avg)",
 )
 ax_sw.axvline(mid_hour, color="#555555", linestyle="--", linewidth=1.1, alpha=0.8)
 ax_sw.set_ylabel(r"Slow Waves 0.75–4 Hz ($\mu V^2$)", color="#1f77b4")
-ax_sig.set_ylabel(r"Sigma / Spindles 11–16 Hz ($\mu V^2$)", color="#ff7f0e")
+ax_sp.set_ylabel("Spindle Rate (spindles / min)", color="#ff7f0e")
 ax_sw.tick_params(axis="y", colors="#1f77b4")
-ax_sig.tick_params(axis="y", colors="#ff7f0e")
-ax_sw.set_xlabel("Time from Lights-Off (hours)")
+ax_sp.tick_params(axis="y", colors="#ff7f0e")
 ax_sw.set_title(
-    "Slow Waves (0.75–4 Hz) vs. Sigma Spindles (11–16 Hz) Across the Night",
+    "Slow Waves (0.75–4 Hz) vs. Sleep Spindle Rate (YASA, 2.5-min avg)",
     fontsize=10.5,
     fontweight="bold",
 )
@@ -315,70 +301,34 @@ lines = l1 + l2
 labels = [ln.get_label() for ln in lines]
 ax_sw.legend(lines, labels, loc="upper right", fontsize=8.5, ncol=2)
 
-# Row 4a: 1st-Half vs. 2nd-Half Clean NREM2 PSD (0.5-25 Hz, Log Scale)
-ax_log = fig.add_subplot(gs[3, 0])
-log_mask = (freqs >= 0.5) & (freqs <= 25.0)
-ax_log.semilogy(
-    freqs[log_mask],
-    psd_1st[log_mask],
-    color="#1f77b4",
-    linewidth=2.0,
-    label=f"1st Half NREM2 (n={n_n2_first} ep)",
+# Row 4: Sleep Spindle Beat Map (11-16 Hz)
+ax_beat = fig.add_subplot(gs[3], sharex=ax_hyp)
+im_beat = ax_beat.imshow(
+    beat_map,
+    origin="lower",
+    aspect="auto",
+    extent=[0.0, float(t_hours[-1]), 10.75, 16.25],
+    cmap="inferno",
+    vmin=0.0,
+    vmax=vmax_amp,
+    interpolation="bilinear",
 )
-ax_log.semilogy(
-    freqs[log_mask],
-    psd_2nd[log_mask],
-    color="#d62728",
-    linewidth=2.0,
-    label=f"2nd Half NREM2 (n={n_n2_second} ep)",
+ax_beat.axvline(mid_hour, color="white", linestyle="--", linewidth=1.1, alpha=0.75)
+ax_beat.grid(True, axis="y", color="white", linestyle=":", alpha=0.22)
+ax_beat.set_ylabel("Spindle Freq (Hz)")
+ax_beat.set_xlabel("Time from Lights-Off (hours)")
+ax_beat.set_title(
+    f"Sleep Spindle Beat Map (11–16 Hz, n={len(sp_t_hours)} YASA spindles)",
+    fontsize=10.5,
+    fontweight="bold",
 )
-ax_log.axvspan(0.75, 4.0, color="#1f77b4", alpha=0.10, label="Slow Waves (0.75–4 Hz)")
-ax_log.axvspan(
-    11.0, 16.0, color="orange", alpha=0.15, label="Sigma / Spindles (11–16 Hz)"
-)
-ax_log.set_xlim(0.5, 25.0)
-ax_log.set_xlabel("Frequency (Hz)")
-ax_log.set_ylabel(r"PSD (Log, $\mu V^2 / Hz$)")
-ax_log.set_title(
-    "Clean NREM2: 1st Half vs. 2nd Half (0.5–25 Hz)", fontsize=10.5, fontweight="bold"
-)
-ax_log.grid(True, which="both", linestyle="--", alpha=0.3)
-ax_log.legend(loc="upper right", fontsize=8)
+cax_beat = ax_beat.inset_axes([1.01, 0.0, 0.014, 1.0])
+cbar_beat = fig.colorbar(im_beat, cax=cax_beat)
+cbar_beat.set_label("Amplitude (µV)", fontsize=8.5)
 
-# Row 4b: 1st-Half vs. 2nd-Half Clean NREM2 Zoomed Sigma (8-20 Hz, Linear Scale)
-ax_zoom = fig.add_subplot(gs[3, 1])
-zoom_mask = (freqs >= 8.0) & (freqs <= 20.0)
-ax_zoom.plot(
-    freqs[zoom_mask],
-    psd_1st[zoom_mask],
-    color="#1f77b4",
-    linewidth=2.2,
-    label=f"1st Half (peak {peak_f_1st:.2f} Hz, {peak_p_1st:.2f})",
-)
-ax_zoom.plot(
-    freqs[zoom_mask],
-    psd_2nd[zoom_mask],
-    color="#d62728",
-    linewidth=2.2,
-    label=f"2nd Half (peak {peak_f_2nd:.2f} Hz, {peak_p_2nd:.2f})",
-)
-ax_zoom.axvspan(11.0, 16.0, color="orange", alpha=0.15, label="Sigma Band (11–16 Hz)")
-ax_zoom.axvline(peak_f_1st, color="#1f77b4", linestyle="--", linewidth=1.1, alpha=0.75)
-ax_zoom.axvline(peak_f_2nd, color="#d62728", linestyle="--", linewidth=1.1, alpha=0.75)
-ax_zoom.set_xlim(8.0, 20.0)
-ax_zoom.set_xticks(np.arange(8, 21, 1))
-ax_zoom.set_xlabel("Frequency (Hz)")
-ax_zoom.set_ylabel(r"PSD ($\mu V^2 / Hz$)")
-ax_zoom.set_title(
-    "Clean NREM2 Zoomed Sigma Band (8–20 Hz)", fontsize=10.5, fontweight="bold"
-)
-ax_zoom.grid(True, linestyle="--", alpha=0.3)
-ax_zoom.legend(loc="upper right", fontsize=8)
-
-out_path = PROJECT_ROOT / "outputs" / "figures" / "night_spectrum_evolution.png"
-out_path.parent.mkdir(parents=True, exist_ok=True)
+out_path = NIGHT_EVOL_FIG_DIR / "night_spectrum_evolution.png"
 fig.subplots_adjust(left=0.07, right=0.92, top=0.95, bottom=0.06)
-fig.savefig(out_path, dpi=150)
+savefig_with_caption(fig, out_path, *PLOT_CAPTIONS["night_spectrum_evolution"], dpi=150)
 print(f"Saved figure to {out_path}")
 
 if __name__ == "__main__":

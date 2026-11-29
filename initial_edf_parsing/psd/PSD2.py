@@ -5,6 +5,7 @@ import numpy as np
 from scipy.signal import welch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
+from plot_caption import PLOT_CAPTIONS, PSD_FIG_DIR, savefig_with_caption
 from reading_working import load_recording
 
 # 1. Settings & Channel Selection
@@ -63,7 +64,7 @@ if psds:
     peak_freq = float(f_sub[spindle_mask][peak_idx])
     peak_power = float(p_sub[spindle_mask][peak_idx])
 
-    plt.figure(figsize=(10, 5))
+    fig = plt.figure(figsize=(10, 5))
     plt.plot(f_sub, p_sub, linewidth=2, color="#1f77b4", label=f"{channel} PSD")
 
     # Highlight spindle range and detected peak
@@ -92,7 +93,9 @@ if psds:
     plt.grid(True, alpha=0.3)
     plt.legend(frameon=True, loc="upper right")
     plt.tight_layout()
-    plt.savefig(f"psd_nrem2_zoomed_{channel}.png", dpi=150)
+    out_path = PSD_FIG_DIR / f"psd_nrem2_zoomed_{channel}.png"
+    savefig_with_caption(fig, out_path, *PLOT_CAPTIONS["psd_nrem2_zoomed_C3"], dpi=150)
+    print(f"Saved {out_path}")
     plt.show()
 else:
     print("No clean NREM2 epochs found.")

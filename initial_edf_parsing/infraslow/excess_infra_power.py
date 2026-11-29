@@ -16,6 +16,7 @@ _PKG_DIR = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(_PKG_DIR / "core"), str(_PKG_DIR / "spindles")]
 
 from infraslow import compute_eip, integrated_eip
+from plot_caption import INFRASLOW_FIG_DIR, PLOT_CAPTIONS, savefig_with_caption
 from reading_working import load_recording
 from spindles import detect_yasa_spindles
 
@@ -99,6 +100,7 @@ ax3.set_title("500 s spindle train with smoothed spindle rate", fontweight="bold
 ax3.grid(True, linestyle="--", alpha=0.3)
 
 plt.tight_layout()
-plt.savefig("excess_infra_power.png", dpi=150)
-print("Saved excess_infra_power.png")
+out_path = INFRASLOW_FIG_DIR / "excess_infra_power.png"
+savefig_with_caption(fig, out_path, *PLOT_CAPTIONS["excess_infra_power"], dpi=150)
+print(f"Saved {out_path}")
 plt.show()
