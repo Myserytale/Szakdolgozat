@@ -9,12 +9,18 @@ if "--show" not in sys.argv:
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from scipy.ndimage import gaussian_filter1d
 
-from ecg import OUT_FIG_DIR, extract_clean_tachogram
-from night_spectrum_evolution_csv import BED_WAKE_CSV, load_bed_wake_windows
-from plot_caption import PLOT_CAPTIONS, savefig_with_caption
-from reading_working import HYPART_DIR, edf_files, load_ecg, load_hypart
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, savefig_with_caption
+from initial_edf_parsing.core.reading_working import (
+    BED_WAKE_CSV, HYPART_DIR, edf_files, load_bed_wake_windows, load_ecg, load_hypart,
+)
+from initial_edf_parsing.ecg.ecg import OUT_FIG_DIR, extract_clean_tachogram, masked_xcorr_lags, smooth_derivative
 
 # 1. Settings
 FS_GRID = 1.0            # 1 Hz uniform grid (exact 1 s lag resolution)
@@ -31,42 +37,7 @@ STAGE_SPECS = [
     ("N2",             lambda h: (h == 2).astype(np.float64), "#1f77b4", 1.8, "-"),
     ("N1",             lambda h: (h == 1).astype(np.float64), "#bcbd22", 1.6, "--"),
     ("REM",            lambda h: (h == 0).astype(np.float64), "#9467bd", 1.8, "-"),
-    ("Wake",           lambda h: (h == 5).astype(np.float64), "#d62728", 1.8, "--"),
 ]
-
-
-def masked_xcorr_lags(x: np.ndarray, y: np.ndarray, max_lag: int, step: int = 1) -> tuple[np.ndarray, np.ndarray]:
-    """Lag-wise Pearson corr(x(t), y(t + lag)) over the overlapping (T - |lag|) window."""
-    lags = np.arange(-max_lag, max_lag + 1, step, dtype=int)
-    out = np.full(len(lags), np.nan, dtype=np.float64)
-    n = min(len(x), len(y))
-    x, y = x[:n], y[:n]
-    for i, lag in enumerate(lags):
-        xs, ys = (x[: n - lag], y[lag:]) if lag >= 0 else (x[-lag:], y[: n + lag])
-        m = np.isfinite(xs) & np.isfinite(ys)
-        if np.sum(m) < 30:
-            continue
-        xv, yv = xs[m], ys[m]
-        xm, ym = xv - np.mean(xv), yv - np.mean(yv)
-        denom = np.sqrt(np.dot(xm, xm) * np.dot(ym, ym))
-        if denom > 0:
-            out[i] = float(np.dot(xm, ym) / denom)
-    return lags.astype(np.float64), out
-
-
-def smooth_derivative(sig: np.ndarray, sigma_s: float) -> np.ndarray:
-    """Computes a Gaussian-smoothed time derivative while masking NaN gaps."""
-    valid = np.isfinite(sig)
-    if np.sum(valid) < 10:
-        return np.full_like(sig, np.nan, dtype=np.float64)
-    idx = np.arange(len(sig), dtype=np.float64)
-    filled = np.interp(idx, idx[valid], sig[valid])
-    deriv = gaussian_filter1d(filled, sigma=sigma_s, order=1, mode="nearest")
-    # Mask samples whose Gaussian support overlaps a missing-data gap
-    if not np.all(valid):
-        gap_dist = gaussian_filter1d((~valid).astype(np.float64), sigma=sigma_s, mode="nearest")
-        deriv[gap_dist > 0.05] = np.nan
-    return deriv
 
 
 def main() -> None:
@@ -143,8 +114,6 @@ def main() -> None:
 
     print("\n=== Derivative Cross-Correlation: d(Stage)/dt vs. d(R-R)/dt ===")
     for name, _, color, lw, ls in STAGE_SPECS:
-        if name == "Wake":
-            continue  # exact negative mirror of Sleep vs. Wake
         arr = np.vstack(deriv_curves[name])
         mean = np.nanmean(arr, axis=0)
         sem = np.nanstd(arr, axis=0, ddof=1) / np.sqrt(np.sum(np.isfinite(arr), axis=0))

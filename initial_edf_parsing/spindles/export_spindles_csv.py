@@ -1,37 +1,39 @@
 """
-Export detected sleep spindles to organized CSV files
-=====================================================
+Export detected YASA sleep spindles (11–16 Hz) to CSV files
+===========================================================
 Directory structure:
-  spindles_csv/
-    ├── custom/   (BB0008_SP2.csv ... BB0009_SP8.csv)
-    ├── bridged/  (BB0008_SP2.csv ... BB0009_SP8.csv)
-    └── yasa/     (BB0008_SP2.csv ... BB0009_SP8.csv)
+  outputs/spindles_csv/yasa/
+    └── BB0008_SP2.csv ... BB0009_SP8.csv
 
 Columns: start_s, end_s, length_s, sleep_stage, amplitude_uV, frequency_Hz, n_channels
 """
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import csv
+import os
 from pathlib import Path
 import sys
-import numpy as np
-from scipy.signal import butter, hilbert, sosfiltfilt
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
-from reading_working import EEG_CHANNELS, edf_files, load_multichannel_recording, load_recording
-from spindles import (
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from initial_edf_parsing.core.reading_working import (
+    EEG_CHANNELS,
+    edf_files,
+    load_multichannel_recording,
+    load_recording,
+)
+from initial_edf_parsing.spindles.spindles import (
     SPINDLES_CSV_DIR,
     annotate_multichannel_coincidence,
-    detect_custom_spindles,
-    detect_custom_spindles_bridged,
     detect_yasa_spindles,
     detect_yasa_spindles_multichannel,
     filter_spindles_min_coincidence,
     get_spindle_csv_path,
     save_spindles_csv,
 )
-
-ALL_DETECTORS = ("custom", "bridged", "yasa")
 
 
 def _csv_has_n_channels(csv_path: Path) -> bool:
@@ -46,29 +48,25 @@ def _csv_has_n_channels(csv_path: Path) -> bool:
 def export_spindles_for_recording(
     edf_name: str,
     channel: str = "C3",
-    detectors: tuple[str, ...] = ALL_DETECTORS,
     stages: tuple[int, ...] = (2, 3, 4),
+    freq_sp: tuple[float, float] = (11, 16),
     multichannel: bool = True,
     min_channels: int = 1,
     overwrite: bool = True,
-) -> dict[str, Path]:
-    """Runs specified spindle detectors on one recording and saves organized CSV files.
+    quiet: bool = False,
+) -> Path:
+    """Runs YASA spindle detection on one recording and saves its CSV file.
 
     When `multichannel=True` (default), detects across all 12 scalp EEG channels
     (`EEG_CHANNELS`) to populate `n_channels` (1..12) for each spindle on `channel`.
     """
-    normalized_dets = tuple("bridged" if d == "custom_bridged" else d for d in detectors)
-    to_run = [
-        det
-        for det in normalized_dets
-        if overwrite
-        or not get_spindle_csv_path(edf_name, det).exists()
-        or (multichannel and not _csv_has_n_channels(get_spindle_csv_path(edf_name, det)))
-    ]
-    if not to_run:
-        return {det: get_spindle_csv_path(edf_name, det) for det in normalized_dets}
-
-    saved_paths: dict[str, Path] = {}
+    out_csv = get_spindle_csv_path(edf_name)
+    if (
+        not overwrite
+        and out_csv.exists()
+        and (not multichannel or _csv_has_n_channels(out_csv))
+    ):
+        return out_csv
 
     if multichannel:
         ch_list = list(EEG_CHANNELS)
@@ -78,140 +76,133 @@ def export_spindles_for_recording(
             edf_name, channels=ch_list
         )
         n_samples = len(hypnogram)
-        stage_mask = np.isin(hypnogram, stages)
-        n2_mask = hypnogram == 2
+        yasa_by_ch = detect_yasa_spindles_multichannel(
+            signals,
+            fs,
+            hypnogram,
+            artefacts,
+            art_idx_map,
+            stage_code=stages,
+            freq_sp=freq_sp,
+        )
+        spindles = annotate_multichannel_coincidence(
+            yasa_by_ch[channel], yasa_by_ch, n_samples
+        )
+        if min_channels > 1:
+            spindles = filter_spindles_min_coincidence(
+                spindles, min_channels=min_channels
+            )
+    else:
+        signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
+        spindles = detect_yasa_spindles(
+            signal,
+            fs,
+            hypnogram,
+            artefacts,
+            art_idx,
+            stage_code=stages,
+            freq_sp=freq_sp,
+        )
 
-        need_custom = "custom" in to_run
-        need_bridged = "bridged" in to_run
-
-        if need_custom or need_bridged:
-            sos = butter(4, (11, 16), btype="bandpass", fs=fs, output="sos")
-            custom_by_ch: dict[str, list[dict]] = {}
-            bridged_by_ch: dict[str, list[dict]] = {}
-
-            for ch in ch_list:
-                sig_ch = signals[ch]
-                clean_ch = artefacts[:, art_idx_map[ch]] == 0
-                is_clean_n2 = n2_mask & clean_ch
-                is_clean_stage = stage_mask & clean_ch
-
-                sigma_ch = sosfiltfilt(sos, sig_ch)
-                env_ch = np.abs(hilbert(sigma_ch))
-
-                if need_custom:
-                    custom_by_ch[ch] = detect_custom_spindles(
-                        sig_ch,
-                        fs,
-                        is_clean_n2,
-                        detect_mask=is_clean_stage,
-                        sigma=sigma_ch,
-                        envelope=env_ch,
-                    )
-                if need_bridged:
-                    bridged_by_ch[ch] = detect_custom_spindles_bridged(
-                        sig_ch,
-                        fs,
-                        is_clean_n2,
-                        detect_mask=is_clean_stage,
-                        sigma=sigma_ch,
-                        envelope=env_ch,
-                    )
-
-        for det in to_run:
-            if det == "custom":
-                spindles = annotate_multichannel_coincidence(
-                    custom_by_ch[channel], custom_by_ch, n_samples
-                )
-            elif det == "bridged":
-                spindles = annotate_multichannel_coincidence(
-                    bridged_by_ch[channel], bridged_by_ch, n_samples
-                )
-            elif det == "yasa":
-                yasa_by_ch = detect_yasa_spindles_multichannel(
-                    signals, fs, hypnogram, artefacts, art_idx_map, stage_code=stages
-                )
-                spindles = annotate_multichannel_coincidence(
-                    yasa_by_ch[channel], yasa_by_ch, n_samples
-                )
-            else:
-                raise ValueError(f"Unknown detector '{det}'. Expected one of {ALL_DETECTORS}.")
-
-            if min_channels > 1:
-                spindles = filter_spindles_min_coincidence(spindles, min_channels=min_channels)
-
-            out_csv = get_spindle_csv_path(edf_name, det)
-            save_spindles_csv(out_csv, spindles, fs, hypnogram)
-            saved_paths[det] = out_csv
+    save_spindles_csv(out_csv, spindles, fs, hypnogram)
+    rel_path = out_csv.relative_to(SPINDLES_CSV_DIR.parent)
+    if not quiet:
+        if multichannel:
             n_ge5 = sum(1 for sp in spindles if sp.get("n_channels", 1) >= 5)
-            rel_path = out_csv.relative_to(SPINDLES_CSV_DIR.parent)
             print(
-                f"Saved {len(spindles):4d} spindles ({n_ge5:3d} in >=5 ch) [{det:7s}] "
+                f"Saved {len(spindles):4d} YASA spindles ({n_ge5:3d} in >=5 ch) "
                 f"from {edf_name} ({channel}) -> {rel_path}"
             )
-        return saved_paths
-
-    # Single-channel fallback when multichannel=False
-    signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
-    clean = artefacts[:, art_idx] == 0
-    is_clean_n2 = (hypnogram == 2) & clean
-    is_clean_stage = np.isin(hypnogram, stages) & clean
-
-    for det in to_run:
-        if det == "yasa":
-            spindles = detect_yasa_spindles(
-                signal, fs, hypnogram, artefacts, art_idx, stage_code=stages
-            )
-        elif det == "bridged":
-            spindles = detect_custom_spindles_bridged(
-                signal, fs, is_clean_n2, detect_mask=is_clean_stage
-            )
-        elif det == "custom":
-            spindles = detect_custom_spindles(
-                signal, fs, is_clean_n2, detect_mask=is_clean_stage
-            )
         else:
-            raise ValueError(f"Unknown detector '{det}'. Expected one of {ALL_DETECTORS}.")
+            print(
+                f"Saved {len(spindles):4d} YASA spindles from {edf_name} ({channel}) -> {rel_path}"
+            )
+    return out_csv
 
-        out_csv = get_spindle_csv_path(edf_name, det)
-        save_spindles_csv(out_csv, spindles, fs, hypnogram)
-        saved_paths[det] = out_csv
-        rel_path = out_csv.relative_to(SPINDLES_CSV_DIR.parent)
-        print(f"Saved {len(spindles):4d} spindles ({det:7s}) from {edf_name} ({channel}) -> {rel_path}")
 
-    return saved_paths
+def _export_one_edf_worker(task: tuple) -> tuple[str, Path, int, int | None]:
+    """Picklable worker wrapper for parallel EDF CSV export."""
+    edf_name, channel, stages, freq_sp, multichannel, min_channels, overwrite = task
+    out_csv = export_spindles_for_recording(
+        edf_name,
+        channel=channel,
+        stages=stages,
+        freq_sp=freq_sp,
+        multichannel=multichannel,
+        min_channels=min_channels,
+        overwrite=overwrite,
+        quiet=True,
+    )
+    with open(out_csv, "r", newline="") as f:
+        rows = list(csv.DictReader(f))
+    n_tot = len(rows)
+    n_ge5 = (
+        sum(1 for r in rows if int(r.get("n_channels") or 1) >= 5)
+        if multichannel
+        else None
+    )
+    return edf_name, out_csv, n_tot, n_ge5
 
 
 def export_all_recordings(
     channel: str = "C3",
-    detectors: tuple[str, ...] = ALL_DETECTORS,
     stages: tuple[int, ...] = (2, 3, 4),
+    freq_sp: tuple[float, float] = (11, 16),
     multichannel: bool = True,
     min_channels: int = 1,
     overwrite: bool = True,
+    workers: int | None = None,
 ) -> None:
-    """Exports spindle CSVs across all recordings in DATA_DIR."""
-    for edf_path in edf_files:
-        export_spindles_for_recording(
+    """Exports YASA spindle CSVs across all recordings in DATA_DIR."""
+    n_workers = (
+        min(6, os.cpu_count() or 1) if workers is None else max(1, int(workers))
+    )
+    if n_workers <= 1:
+        for edf_path in edf_files:
+            export_spindles_for_recording(
+                edf_path.name,
+                channel=channel,
+                stages=stages,
+                freq_sp=freq_sp,
+                multichannel=multichannel,
+                min_channels=min_channels,
+                overwrite=overwrite,
+            )
+        return
+
+    tasks = [
+        (
             edf_path.name,
-            channel=channel,
-            detectors=detectors,
-            stages=stages,
-            multichannel=multichannel,
-            min_channels=min_channels,
-            overwrite=overwrite,
+            channel,
+            stages,
+            freq_sp,
+            multichannel,
+            min_channels,
+            overwrite,
         )
+        for edf_path in edf_files
+    ]
+    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        for edf_name, out_csv, n_tot, n_ge5 in pool.map(_export_one_edf_worker, tasks):
+            rel_path = out_csv.relative_to(SPINDLES_CSV_DIR.parent)
+            if n_ge5 is not None:
+                print(
+                    f"Saved {n_tot:4d} YASA spindles ({n_ge5:3d} in >=5 ch) "
+                    f"from {edf_name} ({channel}) -> {rel_path}"
+                )
+            else:
+                print(
+                    f"Saved {n_tot:4d} YASA spindles from {edf_name} ({channel}) -> {rel_path}"
+                )
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Export sleep spindles to organized CSV files.")
-    parser.add_argument(
-        "--detectors",
-        nargs="+",
-        default=list(ALL_DETECTORS),
-        choices=["custom", "bridged", "yasa"],
-        help="Detectors to export (default: custom bridged yasa).",
+    parser = argparse.ArgumentParser(
+        description="Export YASA sleep spindles (11-16 Hz) to CSV files."
     )
-    parser.add_argument("--channel", default="C3", help="EEG channel name (default: C3).")
+    parser.add_argument(
+        "--channel", default="C3", help="EEG channel name (default: C3)."
+    )
     parser.add_argument(
         "--stages",
         nargs="+",
@@ -220,10 +211,18 @@ if __name__ == "__main__":
         help="Sleep stage codes to include (default: 2 3 4 for N2-N4).",
     )
     parser.add_argument(
+        "--freq-sp",
+        nargs=2,
+        type=float,
+        default=[11.0, 16.0],
+        metavar=("FMIN", "FMAX"),
+        help="YASA spindle passband in Hz (default: 11 16).",
+    )
+    parser.add_argument(
         "--min-channels",
         type=int,
         default=1,
-        help="Only export spindles simultaneously present in at least this many EEG channels (default: 1, all exported with n_channels column).",
+        help="Only export spindles simultaneously present in at least this many EEG channels (default: 1).",
     )
     parser.add_argument(
         "--single-channel",
@@ -235,14 +234,20 @@ if __name__ == "__main__":
         action="store_true",
         help="Skip CSV files that already exist on disk (unless missing n_channels).",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(6, os.cpu_count() or 1),
+        help="Parallel worker processes across EDFs (default: min(6, CPU count); 1 = sequential).",
+    )
     args = parser.parse_args()
 
     export_all_recordings(
         channel=args.channel,
-        detectors=tuple(args.detectors),
         stages=tuple(args.stages),
+        freq_sp=(float(args.freq_sp[0]), float(args.freq_sp[1])),
         multichannel=not args.single_channel,
         min_channels=args.min_channels,
         overwrite=not args.no_overwrite,
+        workers=args.workers,
     )
-

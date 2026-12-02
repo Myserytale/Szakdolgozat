@@ -8,16 +8,22 @@ shown for one specific recording (left) and averaged across all EDF files (right
 
 from pathlib import Path
 import sys
+import matplotlib
+
+if "--show" not in sys.argv:
+    matplotlib.use("Agg")
+
 import matplotlib.pyplot as plt
 import numpy as np
 
-_PKG_DIR = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(_PKG_DIR / "core"), str(_PKG_DIR / "spindles")]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from infraslow import compute_eip
-from plot_caption import INFRASLOW_FIG_DIR, PLOT_CAPTIONS, savefig_with_caption
-from reading_working import edf_files, load_recording
-from spindles import detect_yasa_spindles
+from initial_edf_parsing.core.plot_caption import INFRASLOW_FIG_DIR, PLOT_CAPTIONS, savefig_with_caption
+from initial_edf_parsing.core.reading_working import edf_files, load_recording
+from initial_edf_parsing.infraslow.infraslow import compute_eip
+from initial_edf_parsing.spindles.spindles import detect_yasa_spindles
 
 # 1. Settings
 single_edf = "BB0008_SP3.edf"
@@ -109,8 +115,10 @@ ax_avg.set_title(
 ax_avg.grid(True, which="both", linestyle="--", alpha=0.3)
 ax_avg.legend(loc="lower left")
 
-plt.tight_layout()
+fig.tight_layout()
 out_path = INFRASLOW_FIG_DIR / "fig5_reproduction.png"
 savefig_with_caption(fig, out_path, *PLOT_CAPTIONS["fig5_reproduction"], dpi=150)
 print(f"Saved {out_path}")
-plt.show()
+if "--show" in sys.argv:
+    plt.show()
+plt.close(fig)

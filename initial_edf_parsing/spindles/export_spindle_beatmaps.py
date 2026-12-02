@@ -1,28 +1,37 @@
-"""Export per-recording frontal, central, and parietal spindle beat maps."""
+"""Export per-recording frontal, central, and parietal YASA (11–16 Hz) spindle rasters."""
 
-from datetime import datetime
+from concurrent.futures import ProcessPoolExecutor
+import os
 from pathlib import Path
 import argparse
 import sys
 
 import matplotlib
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
 import numpy as np
 
 matplotlib.use("Agg")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CORE_DIR = PROJECT_ROOT / "initial_edf_parsing" / "core"
-SPINDLE_DIR = PROJECT_ROOT / "initial_edf_parsing" / "spindles"
-sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(CORE_DIR))
-sys.path.insert(0, str(SPINDLE_DIR))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from plot_caption import savefig_with_caption
-from reading_working import DATA_DIR, edf_files, load_multichannel_recording
-from spindle_beatmap import build_spindle_beat_map
-from spindles import detect_yasa_spindles_multichannel
+from initial_edf_parsing.core.plot_caption import savefig_with_caption
+from initial_edf_parsing.core.reading_working import (
+    DATA_DIR,
+    edf_files,
+    get_sleep_window_sec,
+    load_multichannel_recording,
+)
+from initial_edf_parsing.core.spindle_beatmap import (
+    FAST_COLOR,
+    SLOW_COLOR,
+    compute_shared_hist_xmax,
+    plot_spindle_raster,
+)
+from initial_edf_parsing.spindles.spindles import detect_yasa_spindles_multichannel
 
 CHANNELS = ("Fp1", "F3", "C3", "C4", "P3")
 CHANNEL_TITLES = {
@@ -33,48 +42,18 @@ CHANNEL_TITLES = {
     "P3": "Parietal P3−A2",
 }
 STAGES = (2, 3, 4)
+FREQ_SP = (11, 16)
 F_MIN, F_MAX = 10.75, 16.25
+HIST_BIN_HZ = 0.25
 OUTPUT_DIR = PROJECT_ROOT / "outputs" / "figures" / "spindle_beatmaps"
 EVENT_CACHE_DIR = PROJECT_ROOT / "outputs" / "spindle_beatmap_events"
-BED_WAKE_PATH = DATA_DIR / "Bed-Wake_times_25MAY2010_final.csv"
 CAPTION = (
-    "Figure Legend — Frontal, Central, and Parietal Sleep-Spindle Beat Maps",
+    "Figure Legend — Frontal, Central, and Parietal YASA (11–16 Hz) Sleep-Spindle Event Rasters",
     (
-        "Data & Method: YASA detections from Fp1−A2, F3−A2, C3−A2, C4−A1, and P3−A2 during clean N2–N4, shown from Lights-Off to Lights-On for each recording. Each event is rendered at its midpoint as an amplitude-weighted 2D Gaussian glow (vertical sigma 0.16 Hz; visible support about ±0.56 Hz). All maps use a shared amplitude scale.",
-        "Interpretation: Rows compare frontal, central, and parietal frequency distributions by channel and time. The dashed 13-Hz line is a conventional reference cutoff, not evidence that slow and fast spindles form distinct bands on any single channel. Dense overlapping events form a ribbon; this represents event density and amplitude-weighted overlap, not a continuous oscillation.",
+        "Data & Method: Channel-specific YASA detections (11–16 Hz passband, artifact-masked baseline) from Fp1−A2, F3−A2, C3−A2, C4−A1, and P3−A2 during clean N2–N4, shown from Lights-Off to Lights-On. Each detected spindle is plotted at uniform contrast at its midpoint (time, instantaneous frequency) alongside a right-hand 0.25-Hz frequency histogram (shared count scale per recording).",
+        "Interpretation: Removing peak-amplitude color scaling keeps low-amplitude central and parietal detections equally visible. Blue (<13 Hz) and orange (≥13 Hz) markers and the dashed 13-Hz line provide a conventional reference split for comparing frontal slow-spindle shoulders against fast-spindle dominance across scalp regions.",
     ),
 )
-
-
-def _parse_datetime(date_str: str, time_str: str) -> datetime:
-    text = f"{date_str.strip()} {time_str.strip()}"
-    for fmt in ("%d-%b-%y %H:%M:%S", "%d-%b-%y %H:%M"):
-        try:
-            return datetime.strptime(text, fmt)
-        except ValueError:
-            pass
-    raise ValueError(f"Unrecognized date/time format: {text!r}")
-
-
-def _sleep_window_seconds(stem: str) -> tuple[float, float]:
-    subject, recording = stem.split("_SP", maxsplit=1)
-    for line in BED_WAKE_PATH.read_text().splitlines():
-        if not line.strip():
-            continue
-        parts = line.split(";")
-        if (
-            len(parts) >= 8
-            and parts[0].strip() == subject
-            and parts[1].strip() == recording
-        ):
-            start = _parse_datetime(parts[2], parts[3])
-            lights_off = _parse_datetime(parts[4], parts[5])
-            lights_on = _parse_datetime(parts[6], parts[7])
-            return (
-                (lights_off - start).total_seconds(),
-                (lights_on - start).total_seconds(),
-            )
-    raise ValueError(f"{stem} not found in {BED_WAKE_PATH}")
 
 
 def _collect_recording(edf_path: Path) -> dict:
@@ -82,7 +61,7 @@ def _collect_recording(edf_path: Path) -> dict:
     signals, fs, hypnogram, artefacts, art_idx_map = load_multichannel_recording(
         edf_path.name, channels=CHANNELS
     )
-    lights_off_s, lights_on_s = _sleep_window_seconds(stem)
+    lights_off_s, lights_on_s = get_sleep_window_sec(stem)
     duration_s = len(hypnogram) / fs
     lights_off_s = max(0.0, lights_off_s)
     lights_on_s = min(duration_s, lights_on_s)
@@ -96,10 +75,10 @@ def _collect_recording(edf_path: Path) -> dict:
         artefacts,
         art_idx_map,
         stage_code=STAGES,
+        freq_sp=FREQ_SP,
     )
     sleep_duration_h = (lights_on_s - lights_off_s) / 3600.0
     channel_events: dict[str, dict[str, np.ndarray]] = {}
-    all_amplitudes = []
 
     for channel in CHANNELS:
         detections = spindles_by_channel[channel]
@@ -123,80 +102,113 @@ def _collect_recording(edf_path: Path) -> dict:
             "frequency_hz": freqs[keep],
             "amplitude_uv": amplitudes[keep],
         }
-        all_amplitudes.extend(amplitudes[keep].tolist())
 
     return {
         "stem": stem,
         "sleep_duration_h": sleep_duration_h,
         "events": channel_events,
-        "amplitudes": all_amplitudes,
     }
 
 
-def _render_recording(recording: dict, vmax: float) -> Path:
+def _render_recording(recording: dict) -> Path:
     stem = recording["stem"]
     sleep_duration_h = recording["sleep_duration_h"]
-    fig, axes = plt.subplots(
-        len(CHANNELS),
-        1,
-        figsize=(15, 8.5),
-        sharex=True,
-        sharey=True,
-        constrained_layout=True,
-    )
-    image = None
 
-    for ax, channel in zip(axes, CHANNELS):
+    fig = plt.figure(figsize=(15.2, 9.2), constrained_layout=True)
+    gs = fig.add_gridspec(
+        len(CHANNELS),
+        2,
+        width_ratios=[11.0, 1.5],
+        wspace=0.04,
+        hspace=0.28,
+    )
+
+    hist_xmax = compute_shared_hist_xmax(
+        [recording["events"][ch]["frequency_hz"] for ch in CHANNELS],
+        f_min=F_MIN,
+        f_max=F_MAX,
+        hist_bin_hz=HIST_BIN_HZ,
+    )
+
+    main_axes: list[plt.Axes] = []
+    hist_axes: list[plt.Axes] = []
+    for row_idx, channel in enumerate(CHANNELS):
+        share_x = main_axes[0] if main_axes else None
+        ax = fig.add_subplot(gs[row_idx, 0], sharex=share_x)
+        hist_ax = fig.add_subplot(gs[row_idx, 1], sharey=ax)
+        main_axes.append(ax)
+        hist_axes.append(hist_ax)
+
         events = recording["events"][channel]
-        beat_map = build_spindle_beat_map(
+        stats = plot_spindle_raster(
+            ax,
             events["time_h"],
             events["frequency_hz"],
-            events["amplitude_uv"],
             t_max_h=sleep_duration_h,
             f_min=F_MIN,
             f_max=F_MAX,
-            n_x=2400,
-            n_y=220,
-            sigma_y_hz=0.16,
+            marker_size=11.0,
+            alpha=0.68,
+            hist_ax=hist_ax,
+            hist_bin_hz=HIST_BIN_HZ,
+            hist_xmax=hist_xmax,
+            show_ref_label=(row_idx == 0),
         )
-        image = ax.imshow(
-            beat_map,
-            origin="lower",
-            aspect="auto",
-            extent=[0.0, sleep_duration_h, F_MIN, F_MAX],
-            cmap="inferno",
-            vmin=0.0,
-            vmax=vmax,
-            interpolation="bilinear",
+        ax.set_ylabel(f"{CHANNEL_TITLES[channel]}\nFreq (Hz)", fontsize=9.0)
+        ax.set_title(
+            f"{CHANNEL_TITLES[channel]} — {stats['total']} spindles "
+            f"(slow <13 Hz: {stats['slow']} [{stats['slow_pct']:.1f}%] · "
+            f"fast ≥13 Hz: {stats['fast']} [{stats['fast_pct']:.1f}%])",
+            fontsize=9.8,
+            fontweight="bold",
+            loc="left",
         )
-        ax.axhline(13.0, color="white", linestyle="--", linewidth=1.0, alpha=0.8)
-        ax.text(
-            0.995,
-            13.04,
-            "13 Hz reference",
-            transform=ax.get_yaxis_transform(),
-            ha="right",
-            va="bottom",
-            color="white",
-            fontsize=8,
-            bbox={"facecolor": "#222222", "alpha": 0.55, "edgecolor": "none"},
-        )
-        ax.set_ylabel(f"{CHANNEL_TITLES[channel]}\nFrequency (Hz)")
-        ax.set_yticks(np.arange(11, 16.1, 1))
-        ax.set_title(f"{CHANNEL_TITLES[channel]} — {len(events['time_h'])} spindles")
-        ax.grid(axis="y", color="white", linestyle=":", linewidth=0.6, alpha=0.25)
+        if row_idx < len(CHANNELS) - 1:
+            ax.tick_params(axis="x", labelbottom=False)
+            hist_ax.tick_params(axis="x", labelbottom=False)
+        else:
+            hist_ax.set_xlabel("Count", fontsize=8.8)
+            hist_ax.xaxis.set_major_locator(MaxNLocator(nbins=3, integer=True))
+        if row_idx == 0:
+            hist_ax.set_title("Freq dist.", fontsize=9.2, fontweight="bold")
 
-    axes[-1].set_xlabel("Time from Lights-Off (hours)")
-    axes[-1].xaxis.set_major_locator(MaxNLocator(nbins=10))
+    main_axes[-1].set_xlabel("Time from Lights-Off (hours)", fontsize=10.0)
+    main_axes[-1].xaxis.set_major_locator(MaxNLocator(nbins=10))
+
+    legend_handles = [
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color="none",
+            markerfacecolor=SLOW_COLOR,
+            markersize=6.5,
+            label="Slow (<13 Hz)",
+        ),
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color="none",
+            markerfacecolor=FAST_COLOR,
+            markersize=6.5,
+            label="Fast (≥13 Hz)",
+        ),
+    ]
+    main_axes[0].legend(
+        handles=legend_handles,
+        loc="upper right",
+        ncol=2,
+        fontsize=8.2,
+        framealpha=0.92,
+        borderpad=0.3,
+    )
+
     fig.suptitle(
-        f"{stem} — Frontal, Central & Parietal YASA Spindle Beat Maps (clean N2–N4)",
+        f"{stem} — Frontal, Central & Parietal YASA (11–16 Hz) Spindle Event Rasters (clean N2–N4)",
         fontsize=13,
         fontweight="bold",
     )
-    if image is None:
-        raise RuntimeError(f"No channel maps were rendered for {stem}.")
-    colorbar = fig.colorbar(image, ax=axes, location="right", shrink=0.94, pad=0.02)
-    colorbar.set_label("Peak spindle amplitude (µV; shared scale)")
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out_path = OUTPUT_DIR / f"{stem}.png"
@@ -217,45 +229,56 @@ def _save_event_cache(recording: dict) -> Path:
     return cache_path
 
 
+def _process_edf_worker(edf_path: Path) -> tuple[str, Path, str]:
+    """Picklable worker wrapper to collect, cache, and render one EDF raster."""
+    recording = _collect_recording(edf_path)
+    _save_event_cache(recording)
+    out_path = _render_recording(recording)
+    counts = ", ".join(
+        f"{channel}={len(recording['events'][channel]['time_h'])}"
+        for channel in CHANNELS
+    )
+    return edf_path.name, out_path, counts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Export full scalp spindle beat maps for all EDF recordings."
+        description="Export full scalp YASA (11–16 Hz) spindle event rasters for EDF recordings."
     )
     parser.add_argument(
         "--edf",
         nargs="+",
         help="Optional EDF filenames to export (default: all available recordings).",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(6, os.cpu_count() or 1),
+        help="Parallel worker processes across EDFs (default: min(6, CPU count); 1 = sequential).",
+    )
     args = parser.parse_args()
     selected_edfs = (
-        [DATA_DIR / name for name in args.edf]
-        if args.edf
-        else list(edf_files)
+        [DATA_DIR / name for name in args.edf] if args.edf else list(edf_files)
     )
     missing_edfs = [path for path in selected_edfs if not path.is_file()]
     if missing_edfs:
         parser.error(f"EDF file(s) not found: {', '.join(map(str, missing_edfs))}")
 
-    recordings = []
-    all_amplitudes = []
-    for edf_path in selected_edfs:
-        print(f"Detecting channel-specific spindles: {edf_path.name}")
-        recording = _collect_recording(edf_path)
-        all_amplitudes.extend(recording["amplitudes"])
-        recordings.append(recording)
+    n_workers = max(1, int(args.workers))
+    if n_workers <= 1 or len(selected_edfs) <= 1:
+        for edf_path in selected_edfs:
+            print(f"Detecting channel-specific 11–16 Hz YASA spindles: {edf_path.name}")
+            _, out_path, counts = _process_edf_worker(edf_path)
+            print(f"Saved {out_path.relative_to(PROJECT_ROOT)} ({counts})")
+        return
 
-    vmax = float(np.percentile(all_amplitudes, 98)) if all_amplitudes else 1.0
-    if not np.isfinite(vmax) or vmax <= 0:
-        vmax = 1.0
-
-    for recording in recordings:
-        _save_event_cache(recording)
-        out_path = _render_recording(recording, vmax)
-        counts = ", ".join(
-            f"{channel}={len(recording['events'][channel]['time_h'])}"
-            for channel in CHANNELS
-        )
-        print(f"Saved {out_path.relative_to(PROJECT_ROOT)} ({counts})")
+    print(
+        f"Exporting {len(selected_edfs)} YASA (11–16 Hz) spindle rasters "
+        f"across {n_workers} workers..."
+    )
+    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        for _, out_path, counts in pool.map(_process_edf_worker, selected_edfs):
+            print(f"Saved {out_path.relative_to(PROJECT_ROOT)} ({counts})")
 
 
 if __name__ == "__main__":

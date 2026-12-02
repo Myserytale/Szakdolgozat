@@ -12,8 +12,16 @@ J. Neurosci. Methods 316: 22–34, Section 2.2.4.
 4. EIP(f) = PSD_original(f) / PSD_permutated(f) - 1
 """
 
+from pathlib import Path
+import sys
 import numpy as np
 from scipy.signal import welch
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from initial_edf_parsing.core.reading_working import contiguous_runs
 
 
 def make_binary_signal(
@@ -29,10 +37,7 @@ def make_binary_signal(
 
 def contiguous_segments(mask: np.ndarray, min_len: int) -> list[tuple[int, int]]:
     """Returns (start, end) index pairs of True-runs in `mask` that are at least `min_len` long."""
-    diff = np.diff(np.concatenate(([0], mask.astype(np.int8), [0])))
-    starts = np.where(diff == 1)[0]
-    ends = np.where(diff == -1)[0]
-    return [(int(s), int(e)) for s, e in zip(starts, ends) if e - s >= min_len]
+    return contiguous_runs(mask, min_len=min_len)
 
 
 def shuffle_train(binary: np.ndarray, rng: np.random.Generator) -> np.ndarray:

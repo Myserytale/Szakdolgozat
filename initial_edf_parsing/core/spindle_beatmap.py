@@ -1,47 +1,174 @@
-"""Amplitude-coded time-frequency rendering for detected sleep spindles."""
+"""Crisp event-level raster/scatter and marginal frequency rendering for sleep spindles."""
 
+import matplotlib.pyplot as plt
 import numpy as np
 
+SLOW_COLOR = "#2563eb"
+FAST_COLOR = "#ea580c"
+REF_CUTOFF_HZ = 13.0
+DEFAULT_F_MIN = 10.75
+DEFAULT_F_MAX = 16.25
 
-def build_spindle_beat_map(
+
+def plot_spindle_raster(
+    ax: plt.Axes,
     t_hours_sp: np.ndarray,
     freqs_sp: np.ndarray,
-    amps_sp: np.ndarray,
     t_max_h: float,
-    f_min: float = 10.75,
-    f_max: float = 16.25,
-    n_x: int = 1800,
-    n_y: int = 140,
-    sigma_x_px: float = 1.15,
-    sigma_y_hz: float = 0.16,
-) -> np.ndarray:
-    """Render spindles as amplitude-weighted Gaussian glows on a time-frequency grid.
+    *,
+    f_min: float = DEFAULT_F_MIN,
+    f_max: float = DEFAULT_F_MAX,
+    cutoff_hz: float = REF_CUTOFF_HZ,
+    marker_size: float = 11.0,
+    alpha: float = 0.68,
+    hist_ax: plt.Axes | None = None,
+    hist_bin_hz: float = 0.25,
+    hist_xmax: float | None = None,
+    show_ref_label: bool = False,
+) -> dict[str, float | int]:
+    """Plots individual detected spindles as crisp frequency-vs-time scatter events.
 
-    The vertical Gaussian has sigma ``sigma_y_hz`` (0.16 Hz by default), with
-    visible support of approximately +/-0.56 Hz. Overlapping events use a
-    maximum composite so a dense spindle population forms a continuous ribbon
-    without its displayed amplitude growing merely from event count.
+    Every spindle is rendered at uniform visual contrast (no amplitude heatmap),
+    colored blue below ``cutoff_hz`` and orange at or above ``cutoff_hz``.
+    When ``hist_ax`` is provided, draws a matching marginal frequency histogram.
     """
-    t_grid = np.linspace(0.0, t_max_h, n_x)
-    f_grid = np.linspace(f_min, f_max, n_y)
-    canvas = np.zeros((n_y, n_x), dtype=np.float64)
-    dt = t_max_h / (n_x - 1)
-    df = (f_max - f_min) / (n_y - 1)
-    rx = int(np.ceil(4.0 * sigma_x_px))
-    ry = int(np.ceil(3.5 * sigma_y_hz / df))
+    t_arr = np.asarray(t_hours_sp, dtype=float)
+    f_arr = np.asarray(freqs_sp, dtype=float)
+    keep = (
+        np.isfinite(t_arr)
+        & np.isfinite(f_arr)
+        & (t_arr >= 0.0)
+        & (t_arr <= t_max_h)
+        & (f_arr >= f_min)
+        & (f_arr <= f_max)
+    )
+    t_valid = t_arr[keep]
+    f_valid = f_arr[keep]
 
-    for t_i, f_i, a_i in zip(t_hours_sp, freqs_sp, amps_sp):
-        if not (0.0 <= t_i <= t_max_h and np.isfinite(f_i) and np.isfinite(a_i)):
-            continue
-        cx = int(round(t_i / dt))
-        cy = int(round((f_i - f_min) / df))
-        x0, x1 = max(0, cx - rx), min(n_x, cx + rx + 1)
-        y0, y1 = max(0, cy - ry), min(n_y, cy + ry + 1)
-        if x0 >= x1 or y0 >= y1:
-            continue
-        gx = np.exp(-0.5 * ((t_grid[x0:x1] - t_i) / (sigma_x_px * dt)) ** 2)
-        gy = np.exp(-0.5 * ((f_grid[y0:y1] - f_i) / sigma_y_hz) ** 2)
-        canvas[y0:y1, x0:x1] = np.maximum(
-            canvas[y0:y1, x0:x1], a_i * np.outer(gy, gx)
+    is_slow = f_valid < cutoff_hz
+    is_fast = ~is_slow
+    n_total = int(len(t_valid))
+    n_slow = int(np.sum(is_slow))
+    n_fast = int(np.sum(is_fast))
+
+    ax.set_facecolor("#ffffff")
+    ax.axhline(
+        cutoff_hz,
+        color="#475569",
+        linestyle="--",
+        linewidth=1.0,
+        alpha=0.8,
+        zorder=1,
+    )
+    if show_ref_label:
+        ax.text(
+            0.995,
+            cutoff_hz + 0.06,
+            f"{cutoff_hz:g} Hz ref",
+            transform=ax.get_yaxis_transform(),
+            ha="right",
+            va="bottom",
+            color="#334155",
+            fontsize=7.8,
+            bbox={
+                "facecolor": "#ffffff",
+                "alpha": 0.85,
+                "edgecolor": "none",
+                "pad": 1.2,
+            },
+            zorder=4,
         )
-    return canvas
+
+    if n_fast:
+        ax.scatter(
+            t_valid[is_fast],
+            f_valid[is_fast],
+            s=marker_size,
+            color=FAST_COLOR,
+            alpha=alpha,
+            edgecolors="none",
+            zorder=3,
+            label=f"Fast ≥{cutoff_hz:g} Hz ({n_fast})",
+        )
+    if n_slow:
+        ax.scatter(
+            t_valid[is_slow],
+            f_valid[is_slow],
+            s=marker_size,
+            color=SLOW_COLOR,
+            alpha=alpha,
+            edgecolors="none",
+            zorder=3,
+            label=f"Slow <{cutoff_hz:g} Hz ({n_slow})",
+        )
+
+    ax.set_xlim(0.0, t_max_h)
+    ax.set_ylim(f_min, f_max)
+    ax.set_yticks(np.arange(np.ceil(f_min), np.floor(f_max) + 0.1, 1.0))
+    ax.grid(axis="y", color="#cbd5e1", linestyle=":", linewidth=0.75, alpha=0.85, zorder=0)
+    ax.grid(axis="x", color="#e2e8f0", linestyle="-", linewidth=0.6, alpha=0.65, zorder=0)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    max_bin_count = 0
+    if hist_ax is not None:
+        hist_ax.set_facecolor("#ffffff")
+        bins = np.arange(f_min, f_max + hist_bin_hz * 0.5, hist_bin_hz)
+        counts, edges = np.histogram(f_valid, bins=bins)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+        widths = np.diff(edges)
+        colors = [SLOW_COLOR if c < cutoff_hz else FAST_COLOR for c in centers]
+        hist_ax.barh(
+            centers,
+            counts,
+            height=widths * 0.9,
+            color=colors,
+            alpha=0.82,
+            edgecolor="#ffffff",
+            linewidth=0.35,
+            zorder=2,
+        )
+        hist_ax.axhline(
+            cutoff_hz,
+            color="#475569",
+            linestyle="--",
+            linewidth=1.0,
+            alpha=0.8,
+            zorder=3,
+        )
+        max_bin_count = int(counts.max()) if len(counts) else 0
+        xmax = hist_xmax if hist_xmax is not None else max(1.0, max_bin_count * 1.12)
+        hist_ax.set_xlim(0.0, xmax)
+        hist_ax.set_ylim(f_min, f_max)
+        hist_ax.tick_params(axis="y", labelleft=False, length=0)
+        hist_ax.grid(axis="x", color="#e2e8f0", linestyle=":", linewidth=0.7, zorder=0)
+        hist_ax.spines["top"].set_visible(False)
+        hist_ax.spines["right"].set_visible(False)
+
+    return {
+        "total": n_total,
+        "slow": n_slow,
+        "fast": n_fast,
+        "slow_pct": (100.0 * n_slow / n_total) if n_total else 0.0,
+        "fast_pct": (100.0 * n_fast / n_total) if n_total else 0.0,
+        "max_bin_count": max_bin_count,
+    }
+
+
+def compute_shared_hist_xmax(
+    freq_arrays: list[np.ndarray],
+    *,
+    f_min: float = DEFAULT_F_MIN,
+    f_max: float = DEFAULT_F_MAX,
+    hist_bin_hz: float = 0.25,
+) -> float:
+    """Computes a shared histogram x-axis ceiling across multiple channels."""
+    bins = np.arange(f_min, f_max + hist_bin_hz * 0.5, hist_bin_hz)
+    peak = 0
+    for arr in freq_arrays:
+        vals = np.asarray(arr, dtype=float)
+        vals = vals[np.isfinite(vals) & (vals >= f_min) & (vals <= f_max)]
+        if len(vals):
+            counts, _ = np.histogram(vals, bins=bins)
+            peak = max(peak, int(counts.max()))
+    return max(1.0, peak * 1.12)

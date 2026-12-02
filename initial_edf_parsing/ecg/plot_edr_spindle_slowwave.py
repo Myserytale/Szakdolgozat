@@ -13,24 +13,24 @@ import numpy as np
 import pandas as pd
 from scipy.stats import pearsonr
 
-_PKG_DIR = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(_PKG_DIR / s) for s in ("core", "ecg") if str(_PKG_DIR / s) not in sys.path]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from ecg import (
+from initial_edf_parsing.ecg.ecg import (
     AASM_STAGE_ORDER,
     BAND_COLORS,
     OUT_FIG_DIR,
     SUBJECT_COLORS,
     compute_edr_spindle_and_swa,
 )
-from plot_caption import PLOT_CAPTIONS, savefig_with_caption
-from reading_working import PROJECT_ROOT
+from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, savefig_with_caption
 
-DETECTOR = "yasa"
 DEMO_STEM = "BB0008_SP2"
 DEMO_WINDOW_S = (5880.0, 5902.0)
 FS_GRID = 8.0
-OUT_FIG_PATH = OUT_FIG_DIR / "ecg_edr_spindle_slowwave.png"
+OUT_PHASE_PATH = OUT_FIG_DIR / "ecg_edr_spindle_phase.png"
+OUT_SWA_PATH = OUT_FIG_DIR / "ecg_edr_swa_coupling.png"
 OUT_CSV_PATH = PROJECT_ROOT / "outputs" / "reports" / "ecg_edr_spindle_slowwave_summary.csv"
 
 
@@ -115,7 +115,7 @@ def plot_panel_a(ax_top: plt.Axes, ax_bot: plt.Axes, res: dict) -> None:
         d["beat_t_rel_s"],
         d["beat_qrs_centered_uv"],
         "o",
-        color="#b91c1c",
+        color="#0f766e",
         ms=4.3,
         alpha=0.80,
         label="Beat QRS R–S Height (ΔµV)",
@@ -123,15 +123,15 @@ def plot_panel_a(ax_top: plt.Axes, ax_bot: plt.Axes, res: dict) -> None:
     ax_top.plot(
         d["t_edr_rel_s"],
         d["edr_bp_centered_uv"],
-        color="#b91c1c",
+        color="#0f766e",
         lw=2.1,
         label="EDR Breath Wave (0.16–0.38 Hz)",
     )
     q_max = float(np.max(np.abs(d["beat_qrs_centered_uv"])))
     ax_top.set_ylim(-q_max * 1.25, q_max * 1.55)
     ax_top.set_xlim(0.0, w_dur)
-    ax_top.set_ylabel("QRS / EDR (ΔµV)", fontsize=8.5, color="#b91c1c")
-    ax_top.tick_params(axis="y", colors="#b91c1c", labelsize=8.0)
+    ax_top.set_ylabel("QRS / EDR (ΔµV)", fontsize=8.5, color="#0f766e")
+    ax_top.tick_params(axis="y", colors="#0f766e", labelsize=8.0)
     ax_top.tick_params(labelbottom=False)
     ax_top.grid(True, ls="--", alpha=0.3)
     ax_top.legend(loc="upper right", ncol=2, fontsize=7.5, framealpha=0.92)
@@ -208,9 +208,9 @@ def plot_panel_b(ax: plt.Axes, res: dict) -> None:
     y_ref_mid = top_data + 4.2
     x_sm = np.linspace(-180.0, 180.0, 300)
     y_breath = y_ref_mid + 1.8 * np.cos(np.radians(x_sm))
-    ax.plot(x_sm, y_breath, color="#b91c1c", lw=1.6, alpha=0.8)
-    ax.text(-132.0, y_ref_mid + 2.2, "Rising Breath", fontsize=7.6, color="#b91c1c", fontweight="bold", ha="center")
-    ax.text(0.0, y_ref_mid + 2.4, "Breath Peak", fontsize=7.6, color="#b91c1c", ha="center")
+    ax.plot(x_sm, y_breath, color="#0f766e", lw=1.6, alpha=0.85)
+    ax.text(-132.0, y_ref_mid + 2.2, "Rising Breath", fontsize=7.6, color="#0f766e", fontweight="bold", ha="center")
+    ax.text(0.0, y_ref_mid + 2.4, "Breath Peak", fontsize=7.6, color="#0f766e", ha="center")
 
     ax.axvline(f_st["pref_deg"], color="#0f172a", ls="--", lw=1.2, alpha=0.75)
     ax.text(
@@ -274,26 +274,13 @@ def plot_panel_c(ax: plt.Axes, res: dict) -> None:
             zorder=7,
         )
 
-    ax.text(
-        0.03,
-        0.95,
-        "Erratic breathing in W / N1 / REM\n"
-        "vs. metronomic breathing in Deep SWS\n"
-        "(separates REM vs. SWS where bpm is flat!)",
-        transform=ax.transAxes,
-        va="top",
-        ha="left",
-        fontsize=7.9,
-        bbox=dict(boxstyle="round,pad=0.28", facecolor="white", edgecolor="#cbd5e1", alpha=0.93),
-    )
-
     ymin, ymax = ax.get_ylim()
     ax.set_ylim(max(0.08, ymin - 0.02), ymax + 0.06)
     ax.set_xticks(x)
     ax.set_xticklabels(AASM_STAGE_ORDER, fontsize=9.5)
     ax.set_xlabel("Hypnogram Stage (14 Nights, 90 s Centered EDR Windows)")
     ax.set_ylabel("EDR Breathing Steadiness (0.14–0.42 Hz Concentration)")
-    ax.set_title("C. ECG Breathing Steadiness Separates REM, Light N2 & Deep SWS", fontsize=10.5, fontweight="bold")
+    ax.set_title("A. ECG Breathing Steadiness Separates REM, Light N2 & Deep SWS", fontsize=10.5, fontweight="bold")
     ax.grid(True, ls="--", alpha=0.3)
     ax.legend(loc="upper right", fontsize=7.8, framealpha=0.92)
 
@@ -339,7 +326,7 @@ def plot_panel_d(ax: plt.Axes, res: dict) -> None:
         ms=6.0,
         capsize=3.2,
         zorder=5,
-        label=f"Observed SWA (r = {r_obs:+.2f}, p < 1e-300)",
+        label=f"Observed SWA (r = {r_obs:+.2f})",
     )
     ax.errorbar(
         x2,
@@ -352,7 +339,7 @@ def plot_panel_d(ax: plt.Axes, res: dict) -> None:
         ms=5.2,
         capsize=3.0,
         zorder=6,
-        label=f"At Constant Heart Rate (partial r = {r_part_z:+.2f}, p = {p_part_z:.1e})",
+        label=f"At Constant Heart Rate (partial r = {r_part_z:+.2f})",
     )
 
     fold_ticks = [0.25, 0.5, 1.0, 2.0, 4.0]
@@ -362,7 +349,7 @@ def plot_panel_d(ax: plt.Axes, res: dict) -> None:
     ax.set_xlim(-2.6, 2.6)
     ax.set_xlabel("Within-Night EDR Breathing Steadiness (Z-Score)")
     ax.set_ylabel("C3 EEG Slow-Wave Power (0.75–4 Hz vs. Night Avg)")
-    ax.set_title(f"D. Breathing Steadiness Predicts EEG SWA at Constant bpm (n={len(ep_df):,})", fontsize=10.5, fontweight="bold")
+    ax.set_title(f"B. Breathing Steadiness Predicts EEG SWA at Constant bpm (n={len(ep_df):,})", fontsize=10.5, fontweight="bold")
     ax.grid(True, ls="--", alpha=0.3)
     ax.legend(loc="upper left", fontsize=8.0, framealpha=0.93)
 
@@ -371,7 +358,6 @@ def plot_panel_d(ax: plt.Axes, res: dict) -> None:
 
 def main() -> None:
     res = compute_edr_spindle_and_swa(
-        detector=DETECTOR,
         demo_stem=DEMO_STEM,
         demo_window_s=DEMO_WINDOW_S,
         fs_grid=FS_GRID,
@@ -383,31 +369,29 @@ def main() -> None:
     print(f"Saved summary CSV: {OUT_CSV_PATH}")
     print(summary_df.round(4).to_string(index=False))
 
-    fig = plt.figure(figsize=(14.8, 10.2))
-    gs = fig.add_gridspec(2, 2, height_ratios=[1.05, 1.0], hspace=0.33, wspace=0.28)
+    fig1 = plt.figure(figsize=(13.6, 5.4))
+    gs = fig1.add_gridspec(1, 2, wspace=0.26)
     gs_a = gs[0, 0].subgridspec(2, 1, height_ratios=[1.05, 1.0], hspace=0.14)
-    ax_a_top = fig.add_subplot(gs_a[0])
-    ax_a_bot = fig.add_subplot(gs_a[1], sharex=ax_a_top)
-    ax_b = fig.add_subplot(gs[0, 1])
-    ax_c = fig.add_subplot(gs[1, 0])
-    ax_d = fig.add_subplot(gs[1, 1])
-
+    ax_a_top = fig1.add_subplot(gs_a[0])
+    ax_a_bot = fig1.add_subplot(gs_a[1], sharex=ax_a_top)
+    ax_b = fig1.add_subplot(gs[0, 1])
     plot_panel_a(ax_a_top, ax_a_bot, res)
     plot_panel_b(ax_b, res)
+    fig1.suptitle("ECG-Derived Breathing (Zero bpm Used) Locks Fast Spindles (14 EDFs)", fontsize=12.2, fontweight="bold")
+    fig1.subplots_adjust(left=0.07, right=0.97, top=0.88, bottom=0.12)
+    savefig_with_caption(fig1, OUT_PHASE_PATH, *PLOT_CAPTIONS["ecg_edr_spindle_phase"], dpi=160)
+    print(f"\nSaved figure: {OUT_PHASE_PATH}")
+
+    fig2, (ax_c, ax_d) = plt.subplots(1, 2, figsize=(13.2, 5.2))
     plot_panel_c(ax_c, res)
     plot_panel_d(ax_d, res)
-
-    fig.suptitle(
-        "Beyond Heart Rate (Zero bpm Used): ECG-Derived Breathing Locks Spindles & Tracks Slow-Wave Depth (14 EDFs)",
-        fontsize=12.4,
-        fontweight="bold",
-    )
-    fig.subplots_adjust(left=0.065, right=0.965, top=0.915, bottom=0.07)
-    savefig_with_caption(fig, OUT_FIG_PATH, *PLOT_CAPTIONS["ecg_edr_spindle_slowwave"], dpi=160)
-    print(f"\nSaved figure: {OUT_FIG_PATH}")
+    fig2.suptitle("ECG Breathing Steadiness Separates Stages & Tracks Slow-Wave Depth (14 EDFs)", fontsize=12.2, fontweight="bold")
+    fig2.tight_layout(rect=[0, 0, 1, 0.94])
+    savefig_with_caption(fig2, OUT_SWA_PATH, *PLOT_CAPTIONS["ecg_edr_swa_coupling"], dpi=160)
+    print(f"Saved figure: {OUT_SWA_PATH}")
     if "--show" in sys.argv:
         plt.show()
-    plt.close(fig)
+    plt.close("all")
 
 
 if __name__ == "__main__":

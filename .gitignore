@@ -4,11 +4,18 @@
 # Whitelist repository files & folders
 !.gitignore
 !README.md
+!PLOTS.md
 !requirements.txt
 !analysis/
 !initial_edf_parsing/
 !literature/
 !pyeeg/
+
+# Whitelist generated figures & summary reports (keep derived CSV/NPZ caches ignored)
+!outputs/
+outputs/*
+!outputs/figures/
+!outputs/reports/
 
 # Ignore Python caches everywhere
 **/__pycache__/
@@ -21,6 +28,7 @@ archives/
 
 # Ignore large generated data outputs by default (keep source code clean)
 outputs/spindles_csv/
+outputs/slow_waves_csv/
 outputs/ecg_csv/
 initial_edf_parsing/**/spindles_csv/
 initial_edf_parsing/**/*.csv

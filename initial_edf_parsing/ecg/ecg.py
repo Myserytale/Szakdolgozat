@@ -6,32 +6,76 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 from scipy.interpolate import interp1d
+from scipy.ndimage import gaussian_filter1d
 from scipy.signal import butter, detrend, hilbert, sosfiltfilt, welch
 
-_PKG_DIR = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(_PKG_DIR / s) for s in ("core", "infraslow", "psd") if str(_PKG_DIR / s) not in sys.path]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from infraslow import contiguous_segments
-from night_spectrum_evolution_csv import (
+from initial_edf_parsing.core.plot_caption import ECG_FIG_DIR
+from initial_edf_parsing.core.reading_working import (
     BED_WAKE_CSV,
-    ECG_HYP_CSV,
-    SLOW_WAVES_CSV_DIR,
-    SPINDLES_CSV_DIR,
+    HYPART_DIR,
+    STAGE_SHORT,
+    contiguous_runs,
+    edf_files,
     load_bed_wake_windows,
-    load_spindle_df,
+    load_ecg,
+    load_hypart,
+    load_recording,
 )
-from plot_caption import ECG_FIG_DIR
-from reading_working import HYPART_DIR, PROJECT_ROOT, edf_files, load_ecg, load_hypart, load_recording
+from initial_edf_parsing.core.spindle_beatmap import FAST_COLOR, REF_CUTOFF_HZ, SLOW_COLOR
 
-STAGE_MAP = {5: "W", 0: "REM", 1: "N1", 2: "N2", 3: "N3", 4: "N4"}
+STAGE_MAP = STAGE_SHORT
+ECG_HYP_CSV = PROJECT_ROOT / "outputs" / "ecg_csv" / "ecg_analysis_hypno_only_0b_kubios_like.csv"
 ECG_HYP_34_CSV = PROJECT_ROOT / "outputs" / "ecg_csv" / "ecg_analysis_hypno_only_0b_kubios_like_34.csv"
+SLOW_WAVES_CSV_DIR = PROJECT_ROOT / "outputs" / "slow_waves_csv"
+SPINDLES_CSV_DIR = PROJECT_ROOT / "outputs" / "spindles_csv"
 AASM_STAGE_MAP = {5: "W", 1: "N1", 0: "REM", 2: "N2", 3: "SWS"}
 AASM_STAGE_ORDER = ("W", "N1", "REM", "N2", "SWS")
 NORM_METRICS = ("mean_hr_bpm", "sdnn_ms", "rmssd_ms", "poincare_sd2", "sd1_sd2", "log10_lf_hf", "sample_entropy")
 OUT_FIG_DIR = ECG_FIG_DIR
 SUBJECT_COLORS = {"BB0008": "#1f77b4", "BB0009": "#d62728"}
-FAST_CUTOFF_HZ = 13.0
-BAND_COLORS = {"fast": "#1f77b4", "slow": "#ff7f0e"}
+FAST_CUTOFF_HZ = REF_CUTOFF_HZ
+BAND_COLORS = {"fast": FAST_COLOR, "slow": SLOW_COLOR}
+
+
+def load_hypnogram_from_ecg_csv(ecg_df: pd.DataFrame, stem: str) -> np.ndarray:
+    """Reconstructs the 1 Hz Lights-Off -> Lights-On hypnogram from the preloaded ECG DataFrame."""
+    subj, sp_str = stem.split("_SP")
+    sub = ecg_df[(ecg_df["subject"] == subj) & (ecg_df["sp"] == int(sp_str))]
+    if sub.empty:
+        raise ValueError(f"No hypnogram rows for {stem} in {ECG_HYP_CSV}")
+    return np.repeat(
+        sub["hypno"].to_numpy(dtype=np.int16), sub["length"].to_numpy(dtype=int)
+    )
+
+
+def load_spindle_df(csv_path: Path, off_s: float, on_s: float) -> pd.DataFrame:
+    """Loads a spindle CSV and filters events to the [off_s, on_s] sleep window."""
+    df = pd.read_csv(csv_path)
+    mid_raw = 0.5 * (df["start_s"].to_numpy(float) + df["end_s"].to_numpy(float))
+    mask = (mid_raw >= off_s) & (mid_raw <= on_s)
+    sub = df.loc[mask].copy()
+    sub["mid_rel_s"] = mid_raw[mask] - off_s
+    sub["t_hour"] = sub["mid_rel_s"] / 3600.0
+    return sub
+
+
+def load_slow_wave_df(csv_path: Path, off_s: float, on_s: float) -> pd.DataFrame:
+    """Loads a YASA slow-wave event CSV and filters events to the [off_s, on_s] sleep window."""
+    df = pd.read_csv(csv_path)
+    if df.empty:
+        df["mid_rel_s"] = np.array([], dtype=float)
+        df["t_hour"] = np.array([], dtype=float)
+        return df
+    mid_raw = 0.5 * (df["Start"].to_numpy(float) + df["End"].to_numpy(float))
+    mask = (mid_raw >= off_s) & (mid_raw <= on_s)
+    sub = df.loc[mask].copy()
+    sub["mid_rel_s"] = mid_raw[mask] - off_s
+    sub["t_hour"] = sub["mid_rel_s"] / 3600.0
+    return sub
 
 
 def safe_zscore(s: pd.Series) -> pd.Series:
@@ -157,9 +201,9 @@ def extract_clean_tachogram(
 
 
 def align_ecg_segments_with_spindles(
-    detector: str = "yasa", subjects: tuple[str, ...] = ("BB0008", "BB0009"), ecg_csv_path: Path = ECG_HYP_CSV,
+    subjects: tuple[str, ...] = ("BB0008", "BB0009"), ecg_csv_path: Path = ECG_HYP_CSV,
 ) -> pd.DataFrame:
-    """Aligns usable NeuroKit2 HRV segments with total, slow (<13 Hz), and fast (>=13 Hz) spindles."""
+    """Aligns usable NeuroKit2 HRV segments with YASA total, slow (<13 Hz), and fast (>=13 Hz) spindles."""
     df = pd.read_csv(ecg_csv_path)
     df = df[df["subject"].isin(subjects) & (df["usable_segment"] == 1)].copy().replace([np.inf, -np.inf], np.nan)
     windows = load_bed_wake_windows(BED_WAKE_CSV)
@@ -175,7 +219,7 @@ def align_ecg_segments_with_spindles(
     for (subj, sp), g in df.groupby(["subject", "sp"]):
         stem = f"{subj}_SP{int(sp)}"
         off_s, on_s = windows[stem]
-        sp_df = load_spindle_df(SPINDLES_CSV_DIR / detector / f"{stem}.csv", off_s, on_s)
+        sp_df = load_spindle_df(SPINDLES_CSV_DIR / "yasa" / f"{stem}.csv", off_s, on_s)
         mid = sp_df["mid_rel_s"].to_numpy(float) if not sp_df.empty else np.array([], float)
         freqs = sp_df["frequency_Hz"].to_numpy(float) if not sp_df.empty else np.array([], float)
         for idx, row in g.iterrows():
@@ -196,43 +240,60 @@ def align_ecg_segments_with_spindles(
     return df.reset_index(drop=True)
 
 
-def _cross_corr_lags(x: np.ndarray, y: np.ndarray, max_lag: int) -> np.ndarray:
-    """Computes lag-wise Pearson correlation corr(x(t), y(t + lag)) for lag in [-max_lag, max_lag]."""
-    out = np.full(2 * max_lag + 1, np.nan, dtype=np.float64)
-    for i, lag in enumerate(range(-max_lag, max_lag + 1)):
-        xs, ys = (x[: len(x) - lag], y[lag:]) if lag >= 0 else (x[-lag:], y[: len(x) + lag])
-        sx, sy = np.std(xs), np.std(ys)
-        if len(xs) >= 10 and sx > 0 and sy > 0:
-            out[i] = float(np.mean((xs - np.mean(xs)) * (ys - np.mean(ys))) / (sx * sy))
-    return out
+def masked_xcorr_lags(
+    x: np.ndarray,
+    y: np.ndarray,
+    max_lag: int,
+    step: int = 1,
+    min_valid: int = 30,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lag-wise Pearson corr(x(t), y(t + lag)) over the overlapping (T - |lag|) window."""
+    lags = np.arange(-max_lag, max_lag + 1, step, dtype=int)
+    out = np.full(len(lags), np.nan, dtype=np.float64)
+    n = min(len(x), len(y))
+    x, y = x[:n], y[:n]
+    for i, lag in enumerate(lags):
+        xs, ys = (x[: n - lag], y[lag:]) if lag >= 0 else (x[-lag:], y[: n + lag])
+        m = np.isfinite(xs) & np.isfinite(ys)
+        if np.sum(m) < min_valid:
+            continue
+        xv, yv = xs[m], ys[m]
+        xm, ym = xv - np.mean(xv), yv - np.mean(yv)
+        denom = np.sqrt(np.dot(xm, xm) * np.dot(ym, ym))
+        if denom > 0:
+            out[i] = float(np.dot(xm, ym) / denom)
+    return lags.astype(np.float64), out
+
+
+def smooth_derivative(sig: np.ndarray, sigma_s: float) -> np.ndarray:
+    """Computes a Gaussian-smoothed time derivative while masking NaN gaps."""
+    valid = np.isfinite(sig)
+    if np.sum(valid) < 10:
+        return np.full_like(sig, np.nan, dtype=np.float64)
+    idx = np.arange(len(sig), dtype=np.float64)
+    filled = np.interp(idx, idx[valid], sig[valid])
+    deriv = gaussian_filter1d(filled, sigma=sigma_s, order=1, mode="nearest")
+    if not np.all(valid):
+        gap_dist = gaussian_filter1d((~valid).astype(np.float64), sigma=sigma_s, mode="nearest")
+        deriv[gap_dist > 0.05] = np.nan
+    return deriv
 
 
 def compute_micro_and_infraslow(
-    detector: str = "yasa",
-    trace_stem: str = "BB0008_SP6",
-    trace_window_s: tuple[float, float] = (22572.0, 22892.0),
     fs_grid: float = 4.0,
     eeg_channel: str = "P3",
 ) -> dict:
-    """Computes N2 vs. SWS HR infraslow PSD, P3 sigma-HR xcorr (0.006-0.04 Hz), RSA-filtered train-onset dHR, and trace."""
+    """Computes N2 vs. SWS HR infraslow PSD and night-level P3 sigma-HR xcorr (0.006-0.04 Hz)."""
     max_lag = int(round(60.0 * fs_grid))
     nperseg = int(round(256.0 * fs_grid))
     noverlap = int(round(192.0 * fs_grid))
     sos_infra = butter(3, (0.006, 0.04), btype="bandpass", fs=fs_grid, output="sos")
-    sos_de_rsa = butter(3, 0.12, btype="lowpass", fs=fs_grid, output="sos")
-
-    n_pre, n_post = int(round(12.0 * fs_grid)), int(round(18.0 * fs_grid)) + 1
-    t_rel_train = np.arange(-n_pre, n_post, dtype=np.float64) / fs_grid
-    base_mask = (t_rel_train >= -10.0) & (t_rel_train <= -3.0)
 
     psd_hr_n2, psd_hr_sws = [], []
-    xc_fast, xc_slow, xc_surr = [], [], []
-    ep_fast_train: list[np.ndarray] = []
+    xc_fast_nights, xc_slow_nights, xc_surr_nights = [], [], []
     f_psd: np.ndarray | None = None
-    trace_bundle = None
 
     for edf_path in sorted(edf_files):
-        stem = edf_path.stem
         sig_eeg, fs_raw, hyp, art, art_idx = load_recording(edf_path.name, eeg_channel)
         fs = float(fs_raw)
         ecg_d = load_ecg(edf_path.name)
@@ -262,7 +323,8 @@ def compute_micro_and_infraslow(
         clean_n2 = ((hyp == 2) & art_clean)[::step][: len(ihr)] & vmask
         clean_sws = (np.isin(hyp, [3, 4]) & art_clean)[::step][: len(ihr)] & vmask
 
-        for s0, s1 in contiguous_segments(clean_n2, nperseg):
+        night_xf, night_xs, night_xsur = [], [], []
+        for s0, s1 in contiguous_runs(clean_n2, nperseg):
             hr_seg = detrend(ihr[s0:s1])
             f_p, p_hr = welch(hr_seg, fs=fs_grid, window="hann", nperseg=nperseg, noverlap=noverlap)
             f_psd = f_p
@@ -273,71 +335,20 @@ def compute_micro_and_infraslow(
             f_inf = sosfiltfilt(sos_infra, f_db)
             s_inf = sosfiltfilt(sos_infra, s_db)
             hr_inf = sosfiltfilt(sos_infra, hr_seg)
-            xc_fast.append(_cross_corr_lags(f_inf, hr_inf, max_lag))
-            xc_slow.append(_cross_corr_lags(s_inf, hr_inf, max_lag))
-            xc_surr.append(_cross_corr_lags(f_inf, hr_inf[::-1], max_lag))
+            night_xf.append(masked_xcorr_lags(f_inf, hr_inf, max_lag, min_valid=10)[1])
+            night_xs.append(masked_xcorr_lags(s_inf, hr_inf, max_lag, min_valid=10)[1])
+            night_xsur.append(masked_xcorr_lags(f_inf, hr_inf[::-1], max_lag, min_valid=10)[1])
 
-        for s0, s1 in contiguous_segments(clean_sws, nperseg):
+        if night_xf:
+            xc_fast_nights.append(np.nanmean(np.vstack(night_xf), axis=0))
+            xc_slow_nights.append(np.nanmean(np.vstack(night_xs), axis=0))
+            xc_surr_nights.append(np.nanmean(np.vstack(night_xsur), axis=0))
+
+        for s0, s1 in contiguous_runs(clean_sws, nperseg):
             f_p, p_hr = welch(detrend(ihr[s0:s1]), fs=fs_grid, window="hann", nperseg=nperseg, noverlap=noverlap)
             if f_psd is None:
                 f_psd = f_p
             psd_hr_sws.append(p_hr)
-
-        sp_n2 = pd.read_csv(SPINDLES_CSV_DIR / detector / f"{stem}.csv").query("sleep_stage == 'N2'").sort_values("start_s")
-        ihr_fill = pd.Series(ihr).interpolate(limit=20).bfill().ffill().to_numpy(float)
-        ihr_smooth = sosfiltfilt(sos_de_rsa, ihr_fill)
-        fast_starts = sp_n2.loc[sp_n2["frequency_Hz"] >= FAST_CUTOFF_HZ, "start_s"].to_numpy(float)
-        gaps_pre = np.diff(fast_starts, prepend=-999.0)
-        for st_s, gp_s in zip(fast_starts, gaps_pre):
-            c = int(round(st_s * fs_grid))
-            if gp_s >= 10.0 and c >= n_pre and c + n_post <= len(ihr) and clean_n2[c - n_pre : c + n_post].all():
-                seg = ihr_smooth[c - n_pre : c + n_post]
-                ep_fast_train.append(seg - float(np.mean(seg[base_mask])))
-
-        if stem == trace_stem:
-            i0 = max(0, int(round(trace_window_s[0] * fs_grid)))
-            i1 = min(len(ihr), int(round(trace_window_s[1] * fs_grid)))
-            if i1 > i0:
-                t0_s, t1_s = i0 / fs_grid, i1 / fs_grid
-                t_s = np.arange(i1 - i0, dtype=float) / fs_grid
-                ihr_tr = pd.Series(ihr[i0:i1]).interpolate().bfill().ffill().to_numpy(float)
-                f_db_tr = 10.0 * np.log10(np.maximum(env_f[i0:i1], 1e-4))
-                f_db_tr = f_db_tr - float(np.mean(f_db_tr))
-                sigma_infra_tr = sosfiltfilt(
-                    sos_infra, detrend(f_db_tr)
-                )
-                ihr_infra_tr = sosfiltfilt(sos_infra, detrend(ihr_tr))
-                r_trace = float(
-                    np.corrcoef(sigma_infra_tr, ihr_infra_tr)[0, 1]
-                )
-                sp_all = pd.read_csv(SPINDLES_CSV_DIR / detector / f"{stem}.csv")
-                sp_win = sp_all[(sp_all["start_s"] >= t0_s) & (sp_all["end_s"] <= t1_s)]
-                fast_spans = [
-                    (float(s - t0_s), float(e - t0_s))
-                    for s, e in zip(
-                        sp_win.loc[sp_win["frequency_Hz"] >= FAST_CUTOFF_HZ, "start_s"],
-                        sp_win.loc[sp_win["frequency_Hz"] >= FAST_CUTOFF_HZ, "end_s"],
-                    )
-                ]
-                slow_spans = [
-                    (float(s - t0_s), float(e - t0_s))
-                    for s, e in zip(
-                        sp_win.loc[sp_win["frequency_Hz"] < FAST_CUTOFF_HZ, "start_s"],
-                        sp_win.loc[sp_win["frequency_Hz"] < FAST_CUTOFF_HZ, "end_s"],
-                    )
-                ]
-                trace_bundle = {
-                    "stem": stem,
-                    "t_s": t_s,
-                    "t0_s": t0_s,
-                    "t1_s": t1_s,
-                    "ihr": ihr_tr,
-                    "ihr_infra_band": ihr_infra_tr,
-                    "sigma_infra_band": sigma_infra_tr,
-                    "r_trace": r_trace,
-                    "fast_spans": fast_spans,
-                    "slow_spans": slow_spans,
-                }
 
     f_mhz = f_psd * 1000.0 if f_psd is not None else np.array([], dtype=float)
     return {
@@ -346,12 +357,9 @@ def compute_micro_and_infraslow(
         "psd_hr_n2": np.vstack(psd_hr_n2),
         "psd_hr_sws": np.vstack(psd_hr_sws),
         "tau_s": np.arange(-max_lag, max_lag + 1, dtype=float) / fs_grid,
-        "xc_fast": np.vstack(xc_fast),
-        "xc_slow": np.vstack(xc_slow),
-        "xc_surr": np.vstack(xc_surr),
-        "t_rel_train": t_rel_train,
-        "ep_fast_train": np.vstack(ep_fast_train),
-        "trace": trace_bundle,
+        "xc_fast_nights": np.vstack(xc_fast_nights),
+        "xc_slow_nights": np.vstack(xc_slow_nights),
+        "xc_surr_nights": np.vstack(xc_surr_nights),
     }
 
 
@@ -425,7 +433,6 @@ def _rayleigh_stats(phases: np.ndarray) -> dict:
 
 
 def compute_edr_spindle_and_swa(
-    detector: str = "yasa",
     demo_stem: str = "BB0008_SP2",
     demo_window_s: tuple[float, float] = (5880.0, 5902.0),
     fs_grid: float = 8.0,
@@ -444,7 +451,7 @@ def compute_edr_spindle_and_swa(
     for edf_path in sorted(edf_files):
         stem = edf_path.stem
         subj = stem.split("_")[0]
-        off_s, _ = windows[stem]
+        off_s, on_s = windows[stem]
         ecg_d = load_ecg(edf_path.name)
         fs = float(ecg_d["fs"])
         hyp, art, art_chs = load_hypart(HYPART_DIR / f"{stem}.hypart")
@@ -460,7 +467,7 @@ def compute_edr_spindle_and_swa(
         if n_clean > 10:
             unif_phase[clean_n2] = 2.0 * np.pi * (stats.rankdata(raw_phase[clean_n2]) / n_clean) - np.pi
 
-        sp_n2 = pd.read_csv(SPINDLES_CSV_DIR / detector / f"{stem}.csv").query("sleep_stage == 'N2'")
+        sp_n2 = pd.read_csv(SPINDLES_CSV_DIR / "yasa" / f"{stem}.csv").query("sleep_stage == 'N2'")
         for is_fast, label in [(sp_n2["frequency_Hz"] >= FAST_CUTOFF_HZ, "fast"), (sp_n2["frequency_Hz"] < FAST_CUTOFF_HZ, "slow")]:
             sub_sp = sp_n2[is_fast]
             mid_s = 0.5 * (sub_sp["start_s"].to_numpy(float) + sub_sp["end_s"].to_numpy(float))
@@ -472,12 +479,14 @@ def compute_edr_spindle_and_swa(
             else:
                 slow_ph_list.append(unif_phase[idx])
 
-        sw_df = pd.read_csv(SLOW_WAVES_CSV_DIR / f"{stem}.csv")
+        sw_df = load_slow_wave_df(SLOW_WAVES_CSV_DIR / f"{stem}.csv", off_s, on_s)
+        sw_mid_s = sw_df["mid_rel_s"].to_numpy(float) + off_s
+        n_epochs = int((on_s - off_s) // 30.0)
         hyp_m = np.where(hyp == 4, 3, hyp)
         t_beats_rr, rr_good = edr_d["beat_t_s"], edr_d["beat_rr_ms"]
         nperseg_w, noverlap_w = int(round(32.0 * fs_grid)), int(round(16.0 * fs_grid))
 
-        for ep in range(1, len(sw_df) - 1):
+        for ep in range(1, n_epochs - 1):
             e0, e1 = int(round((off_s + ep * 30.0) * fs)), int(round((off_s + (ep + 1) * 30.0) * fs))
             s_blk = hyp_m[e0:e1]
             if len(s_blk) == 0:
@@ -501,7 +510,8 @@ def compute_edr_spindle_and_swa(
             resp_reg = float(1.0 + np.sum(pr * np.log(pr + 1e-12)) / np.log(len(pr)))
             resp_brpm = float(f_p[rb][int(np.argmax(p_e[rb]))] * 60.0)
             hr_bpm = float(np.mean(60000.0 / rr_good[bm]))
-            swa_uv2 = max(float(sw_df["slow_wave_uV2"].iloc[ep]), 0.1)
+            sw_count_w = int(np.sum((sw_mid_s >= t0_w) & (sw_mid_s < t1_w)))
+            swa_uv2 = max(sw_count_w / 1.5, 0.1)
             ep_rows.append(
                 {
                     "stem": stem,

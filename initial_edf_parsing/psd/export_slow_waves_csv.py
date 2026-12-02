@@ -1,163 +1,256 @@
 """
-Export Per-Epoch Slow-Wave Band Power (0.75-4 Hz) to CSV
-==========================================================
-Computes 30-second epoch Welch PSDs across each recording's Lights-Off -> Lights-On
-sleep window on channel C3 (interpolating short <=2 epoch artifact gaps and leaving
-extended artifact blocks as NaN) and saves 0.75-4 Hz integrated power (uV^2) to:
+Export YASA-Detected Slow Waves (0.3–1.5 Hz) to CSV
+===================================================
+Detects individual NREM slow waves (N2–N4) using `yasa.sw_detect()` on
+artifact-masked EEG and saves per-recording event tables to:
   outputs/slow_waves_csv/<recording_stem>.csv
 """
 
 import argparse
-import csv
-from datetime import datetime
+from concurrent.futures import ProcessPoolExecutor
+import os
 from pathlib import Path
 import sys
+import warnings
+
 import numpy as np
-from scipy.signal import welch
+import pandas as pd
+import yasa
 
-_CORE_DIR = Path(__file__).resolve().parents[1] / "core"
-if str(_CORE_DIR) not in sys.path:
-    sys.path.insert(0, str(_CORE_DIR))
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from reading_working import DATA_DIR, PROJECT_ROOT, edf_files, load_recording
+from initial_edf_parsing.core.reading_working import (
+    PROJECT_ROOT as CORE_ROOT,
+    STAGE_NAMES,
+    edf_files,
+    load_recording,
+)
 
-SLOW_WAVES_CSV_DIR = PROJECT_ROOT / "outputs" / "slow_waves_csv"
-BED_WAKE_CSV = DATA_DIR / "Bed-Wake_times_25MAY2010_final.csv"
-EPOCH_SEC = 30
-WELCH_SEC = 4
-MAX_INTERP_GAP_EPOCHS = 2
-CSV_COLUMNS = ["epoch", "t_rel_s", "t_hour", "sleep_stage", "slow_wave_uV2"]
-
-
-def _parse_dt(date_str: str, time_str: str) -> datetime:
-    text = f"{date_str.strip()} {time_str.strip()}"
-    for fmt in ("%d-%b-%y %H:%M:%S", "%d-%b-%y %H:%M"):
-        try:
-            return datetime.strptime(text, fmt)
-        except ValueError:
-            pass
-    raise ValueError(f"Unrecognized date/time format: {text!r}")
-
-
-def get_sleep_window_sec(bed_wake_csv: Path, stem: str) -> tuple[float, float]:
-    """Returns (lights_off_sec, lights_on_sec) relative to EDF start."""
-    subj, night = stem.split("_SP")
-    for line in bed_wake_csv.read_text().splitlines():
-        if not line.strip():
-            continue
-        parts = line.split(";")
-        if len(parts) >= 8 and parts[0].strip() == subj and parts[1].strip() == night:
-            t0 = _parse_dt(parts[2], parts[3])
-            toff = _parse_dt(parts[4], parts[5])
-            ton = _parse_dt(parts[6], parts[7])
-            return (toff - t0).total_seconds(), (ton - t0).total_seconds()
-    raise ValueError(f"{stem} not found in {bed_wake_csv}")
+SLOW_WAVES_CSV_DIR = CORE_ROOT / "outputs" / "slow_waves_csv"
+DEFAULT_STAGES = (2, 3, 4)  # N2, N3, N4
+BASE_CSV_COLUMNS = [
+    "Start",
+    "NegPeak",
+    "MidCrossing",
+    "PosPeak",
+    "End",
+    "Duration",
+    "ValNegPeak",
+    "ValPosPeak",
+    "PTP",
+    "Slope",
+    "Frequency",
+    "Stage",
+    "SleepStage",
+    "Channel",
+]
 
 
-def interpolate_short_gaps(
-    arr_2d: np.ndarray, valid_mask: np.ndarray, max_gap: int = 2
-) -> np.ndarray:
-    """Linearly interpolates interior invalid runs of length <= `max_gap` along axis 0."""
-    out = arr_2d.copy()
-    n = len(valid_mask)
-    diff = np.diff(np.concatenate(([0], (~valid_mask).astype(np.int8), [0])))
-    starts = np.where(diff == 1)[0]
-    ends = np.where(diff == -1)[0]
+def detect_yasa_slow_waves(
+    signal: np.ndarray,
+    fs: int,
+    hypnogram: np.ndarray,
+    artefacts: np.ndarray,
+    art_idx: int,
+    channel: str = "C3",
+    stage_code: int | tuple[int, ...] = DEFAULT_STAGES,
+    freq_sw: tuple[float, float] = (0.3, 1.5),
+    coupling: bool = False,
+) -> pd.DataFrame:
+    """Detects clean NREM slow waves using YASA `sw_detect` on artifact-masked epochs."""
+    include = (stage_code,) if isinstance(stage_code, int) else tuple(stage_code)
+    clean_hypno = np.asarray(hypnogram, dtype=np.int16).copy()
+    clean_hypno[artefacts[:, art_idx] != 0] = -1
 
-    for s, e in zip(starts, ends):
-        if s > 0 and e < n and (e - s) <= max_gap:
-            left = out[s - 1]
-            right = out[e]
-            gap = e - s
-            for k in range(gap):
-                alpha = (k + 1) / (gap + 1)
-                out[s + k] = (1.0 - alpha) * left + alpha * right
-    return out
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="invalid value encountered in divide",
+            category=RuntimeWarning,
+        )
+        sw = yasa.sw_detect(
+            np.asarray(signal, dtype=np.float64),
+            sf=fs,
+            ch_names=[channel],
+            hypno=clean_hypno,
+            include=include,
+            freq_sw=freq_sw,
+            coupling=coupling,
+        )
+
+    if sw is None:
+        return pd.DataFrame(columns=BASE_CSV_COLUMNS)
+
+    df = sw.summary()
+    if df is None or df.empty:
+        return pd.DataFrame(columns=BASE_CSV_COLUMNS)
+
+    # Keep only events whose full [Start, End] span is artifact-free
+    clean_idx = []
+    n_samples = len(artefacts)
+    for idx, row in df.iterrows():
+        s = max(0, int(round(float(row["Start"]) * fs)))
+        e = min(n_samples, int(round(float(row["End"]) * fs)))
+        if e > s and np.all(artefacts[s:e, art_idx] == 0):
+            clean_idx.append(idx)
+
+    df = df.loc[clean_idx].copy()
+    if df.empty:
+        return pd.DataFrame(columns=BASE_CSV_COLUMNS)
+
+    if "Stage" in df.columns:
+        df["Stage"] = df["Stage"].astype(int)
+        df["SleepStage"] = df["Stage"].map(STAGE_NAMES).fillna(df["Stage"].astype(str))
+    else:
+        df["Stage"] = -1
+        df["SleepStage"] = "Unknown"
+
+    if "Channel" not in df.columns:
+        df["Channel"] = channel
+
+    extra_cols = [c for c in df.columns if c not in BASE_CSV_COLUMNS and c != "IdxChannel"]
+    cols = [c for c in BASE_CSV_COLUMNS if c in df.columns] + extra_cols
+    return df[cols].reset_index(drop=True)
 
 
-def export_slow_waves_for_recording(edf_name: str, channel: str = "C3") -> Path:
-    """Computes and saves per-epoch 0.75-4 Hz slow-wave power CSV for one recording."""
-    signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
-    art_mask = artefacts[:, art_idx] != 0
-
+def export_slow_waves_for_recording(
+    edf_name: str,
+    channel: str = "C3",
+    stages: tuple[int, ...] = DEFAULT_STAGES,
+    freq_sw: tuple[float, float] = (0.3, 1.5),
+    coupling: bool = False,
+    overwrite: bool = True,
+    quiet: bool = False,
+) -> Path:
+    """Runs YASA slow-wave detection on one recording and saves its event CSV."""
     stem = Path(edf_name).stem
-    off_s, on_s = get_sleep_window_sec(BED_WAKE_CSV, stem)
-    first_sample = max(0, int(round(off_s * fs)))
-    last_sample = min(len(signal), int(round(on_s * fs)))
-
-    signal = signal[first_sample:last_sample]
-    hypnogram = hypnogram[first_sample:last_sample]
-    art_mask = art_mask[first_sample:last_sample]
-
-    epoch_len = fs * EPOCH_SEC
-    n_epochs = len(signal) // epoch_len
-    nperseg = fs * WELCH_SEC
-    step = nperseg // 2
-    freqs = np.fft.rfftfreq(nperseg, 1.0 / fs)
-
-    Sxx_spec = np.full((n_epochs, len(freqs)), np.nan, dtype=np.float64)
-    hyp_epochs = hypnogram[: n_epochs * epoch_len : epoch_len]
-
-    for ep in range(n_epochs):
-        s = ep * epoch_len
-        e = s + epoch_len
-        sub_psds = []
-        for sub_s in range(s, e - nperseg + 1, step):
-            sub_e = sub_s + nperseg
-            if np.any(art_mask[sub_s:sub_e]):
-                continue
-            _, p_sub = welch(
-                signal[sub_s:sub_e],
-                fs=fs,
-                window="hann",
-                nperseg=nperseg,
-                noverlap=0,
-                scaling="density",
-            )
-            sub_psds.append(p_sub)
-        if sub_psds:
-            Sxx_spec[ep] = np.mean(sub_psds, axis=0)
-
-    valid_spec = ~np.isnan(Sxx_spec[:, 0])
-    Sxx_interp = interpolate_short_gaps(Sxx_spec, valid_spec, max_gap=MAX_INTERP_GAP_EPOCHS)
-    interp_valid = ~np.isnan(Sxx_interp[:, 0])
-
-    slow_wave_mask = (freqs >= 0.75) & (freqs <= 4.0)
-    slow_wave_power = np.full(n_epochs, np.nan, dtype=np.float64)
-    slow_wave_power[interp_valid] = np.trapezoid(
-        Sxx_interp[interp_valid][:, slow_wave_mask], freqs[slow_wave_mask], axis=1
-    )
-
     SLOW_WAVES_CSV_DIR.mkdir(parents=True, exist_ok=True)
     out_csv = SLOW_WAVES_CSV_DIR / f"{stem}.csv"
-    with open(out_csv, "w", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(CSV_COLUMNS)
-        for ep in range(n_epochs):
-            t_rel_s = ep * EPOCH_SEC
-            val = slow_wave_power[ep]
-            writer.writerow(
-                [
-                    ep,
-                    t_rel_s,
-                    f"{t_rel_s / 3600.0:.6f}",
-                    int(hyp_epochs[ep]),
-                    f"{val:.4f}" if np.isfinite(val) else "",
-                ]
-            )
+    if not overwrite and out_csv.exists():
+        return out_csv
+
+    signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
+    df = detect_yasa_slow_waves(
+        signal,
+        fs,
+        hypnogram,
+        artefacts,
+        art_idx,
+        channel=channel,
+        stage_code=stages,
+        freq_sw=freq_sw,
+        coupling=coupling,
+    )
+    df.to_csv(out_csv, index=False)
+    if not quiet:
+        print(
+            f"Saved {len(df):4d} YASA slow waves from {edf_name} ({channel}) "
+            f"-> {out_csv.relative_to(CORE_ROOT)}"
+        )
     return out_csv
+
+
+def _export_one_worker(task: tuple) -> tuple[str, Path, int]:
+    edf_name, channel, stages, freq_sw, coupling, overwrite = task
+    out_csv = export_slow_waves_for_recording(
+        edf_name,
+        channel=channel,
+        stages=stages,
+        freq_sw=freq_sw,
+        coupling=coupling,
+        overwrite=overwrite,
+        quiet=True,
+    )
+    n_events = len(pd.read_csv(out_csv)) if out_csv.exists() else 0
+    return edf_name, out_csv, n_events
+
+
+def export_all_recordings(
+    channel: str = "C3",
+    stages: tuple[int, ...] = DEFAULT_STAGES,
+    freq_sw: tuple[float, float] = (0.3, 1.5),
+    coupling: bool = False,
+    overwrite: bool = True,
+    workers: int | None = None,
+) -> None:
+    """Exports YASA slow-wave event CSVs across all recordings in DATA_DIR."""
+    n_workers = (
+        min(6, os.cpu_count() or 1) if workers is None else max(1, int(workers))
+    )
+    if n_workers <= 1:
+        for edf_path in edf_files:
+            export_slow_waves_for_recording(
+                edf_path.name,
+                channel=channel,
+                stages=stages,
+                freq_sw=freq_sw,
+                coupling=coupling,
+                overwrite=overwrite,
+            )
+        return
+
+    tasks = [
+        (edf_path.name, channel, stages, freq_sw, coupling, overwrite)
+        for edf_path in edf_files
+    ]
+    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        for edf_name, out_csv, n_events in pool.map(_export_one_worker, tasks):
+            print(
+                f"Saved {n_events:4d} YASA slow waves from {edf_name} ({channel}) "
+                f"-> {out_csv.relative_to(CORE_ROOT)}"
+            )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Export per-epoch 0.75-4 Hz slow-wave power CSVs for all recordings."
+        description="Export YASA slow-wave event CSVs (N2–N4) for all EDF recordings."
     )
-    parser.add_argument("--channel", default="C3", help="EEG channel name (default: C3).")
+    parser.add_argument(
+        "--channel", default="C3", help="EEG channel name (default: C3)."
+    )
+    parser.add_argument(
+        "--stages",
+        nargs="+",
+        type=int,
+        default=list(DEFAULT_STAGES),
+        help="Sleep stage codes to include (default: 2 3 4 for N2–N4).",
+    )
+    parser.add_argument(
+        "--freq-sw",
+        nargs=2,
+        type=float,
+        default=[0.3, 1.5],
+        metavar=("FMIN", "FMAX"),
+        help="Slow-wave bandpass range in Hz (default: 0.3 1.5).",
+    )
+    parser.add_argument(
+        "--coupling",
+        action="store_true",
+        help="Also compute YASA slow-wave–sigma phase-amplitude coupling columns.",
+    )
+    parser.add_argument(
+        "--no-overwrite",
+        action="store_true",
+        help="Skip CSV files that already exist on disk.",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(6, os.cpu_count() or 1),
+        help="Parallel worker processes across EDFs (default: min(6, CPU count); 1 = sequential).",
+    )
     args = parser.parse_args()
 
-    for edf_path in edf_files:
-        out_csv = export_slow_waves_for_recording(edf_path.name, channel=args.channel)
-        print(f"Saved {out_csv.relative_to(PROJECT_ROOT)}")
+    export_all_recordings(
+        channel=args.channel,
+        stages=tuple(args.stages),
+        freq_sw=(float(args.freq_sw[0]), float(args.freq_sw[1])),
+        coupling=args.coupling,
+        overwrite=not args.no_overwrite,
+        workers=args.workers,
+    )
 
 
 if __name__ == "__main__":

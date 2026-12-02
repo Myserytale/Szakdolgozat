@@ -1,3 +1,4 @@
+from datetime import datetime
 from pathlib import Path
 import numpy as np
 import pyedflib
@@ -7,10 +8,34 @@ from scipy.signal import butter, find_peaks, sosfiltfilt
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = PROJECT_ROOT / "Guildford"
 HYPART_DIR = DATA_DIR / "hypart"
+BED_WAKE_CSV = DATA_DIR / "Bed-Wake_times_25MAY2010_final.csv"
 
 edf_files = sorted(DATA_DIR.glob("*.edf"))
 
 ECG_CHANNEL = "ECG1 ECG2"
+
+STAGE_NAMES = {
+    0: "REM",
+    1: "N1",
+    2: "N2",
+    3: "N3",
+    4: "N4",
+    5: "Wake",
+    6: "Movement",
+    9: "Unscored",
+}
+STAGE_SHORT = {5: "W", 0: "REM", 1: "N1", 2: "N2", 3: "N3", 4: "N4"}
+STAGE_TO_HYP_Y = {5: 0.0, 0: 1.0, 1: 2.0, 2: 3.0, 3: 4.0, 4: 5.0}
+HYP_Y_LABELS = ["W", "REM", "N1", "N2", "N3", "N4"]
+STAGE_COLORS = {
+    5: "#ff7f0e",
+    0: "#9467bd",
+    1: "#bcbd22",
+    2: "#1f77b4",
+    3: "#2ca02c",
+    4: "#d62728",
+    9: "#7f7f7f",
+}
 
 # All 12 scalp EEG derivations present across the Guildford dataset
 EEG_CHANNELS = [
@@ -96,7 +121,7 @@ def load_hypart(file_path: Path | str) -> tuple[np.ndarray, np.ndarray, list[str
     Returns
     -------
     hypnogram : np.ndarray (shape: [n_samples,], dtype: int8)
-        Sleep stage per sample (0: Wake, 1: N1, 2: N2, 3: N3, 4: N4, 5: REM).
+        Sleep stage per sample (0: REM, 1: N1, 2: N2, 3: N3, 4: N4, 5: Wake, 6: Movement, 9: Unscored).
     artefacts : np.ndarray (shape: [n_samples, n_art_channels], dtype: int8)
         Artifact flags matrix (0 = clean).
     art_channels : list[str]
@@ -358,3 +383,109 @@ def compute_epoch_ecg_stats(
         "mean_rr_ms": mean_rr_ms,
         "sdnn_ms": sdnn_ms,
     }
+
+
+def _parse_bed_wake_dt(date_str: str, time_str: str) -> datetime:
+    text = f"{date_str.strip()} {time_str.strip()}"
+    for fmt in ("%d-%b-%y %H:%M:%S", "%d-%b-%y %H:%M"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            pass
+    raise ValueError(f"Unrecognized date/time format: {text!r}")
+
+
+def load_bed_wake_windows(csv_path: Path = BED_WAKE_CSV) -> dict[str, tuple[float, float]]:
+    """Parses Lights-Off and Lights-On offsets (seconds from recording start) per recording."""
+    windows: dict[str, tuple[float, float]] = {}
+    for line in Path(csv_path).read_text().splitlines():
+        if not line.strip():
+            continue
+        parts = line.split(";")
+        if len(parts) < 8:
+            continue
+        subj = parts[0].strip()
+        night = parts[1].strip()
+        t_start = _parse_bed_wake_dt(parts[2], parts[3])
+        t_off = _parse_bed_wake_dt(parts[4], parts[5])
+        t_on = _parse_bed_wake_dt(parts[6], parts[7])
+        windows[f"{subj}_SP{night}"] = (
+            (t_off - t_start).total_seconds(),
+            (t_on - t_start).total_seconds(),
+        )
+    return windows
+
+
+def get_sleep_window_sec(stem_or_name: str, csv_path: Path = BED_WAKE_CSV) -> tuple[float, float]:
+    """Returns (lights_off_sec, lights_on_sec) relative to EDF start for one recording."""
+    stem = Path(stem_or_name).stem
+    windows = load_bed_wake_windows(csv_path)
+    if stem not in windows:
+        raise ValueError(f"{stem} not found in {csv_path}")
+    return windows[stem]
+
+
+def contiguous_runs(mask: np.ndarray, min_len: int = 1) -> list[tuple[int, int]]:
+    """Returns half-open (start, end) runs where boolean `mask` is True with length >= `min_len`."""
+    arr = np.asarray(mask, dtype=bool)
+    if arr.size == 0:
+        return []
+    edges = np.diff(np.concatenate(([False], arr, [False])).astype(np.int8))
+    starts = np.flatnonzero(edges == 1)
+    ends = np.flatnonzero(edges == -1)
+    return [(int(s), int(e)) for s, e in zip(starts, ends) if (e - s) >= min_len]
+
+
+def rolling_nanmean(arr: np.ndarray, win: int = 5) -> np.ndarray:
+    """Centered rolling mean ignoring NaN values."""
+    arr_f = np.asarray(arr, dtype=np.float64)
+    half = win // 2
+    out = np.full_like(arr_f, np.nan, dtype=np.float64)
+    for idx in range(len(arr_f)):
+        chunk = arr_f[max(0, idx - half) : min(len(arr_f), idx + half + 1)]
+        if np.any(np.isfinite(chunk)):
+            out[idx] = float(np.nanmean(chunk))
+    return out
+
+
+def interpolate_short_gaps(
+    arr_2d: np.ndarray, valid_mask: np.ndarray, max_gap: int = 2
+) -> np.ndarray:
+    """Linearly interpolates interior invalid runs of length <= `max_gap` along axis 0."""
+    out = arr_2d.copy()
+    n = len(valid_mask)
+    for s, e in contiguous_runs(~np.asarray(valid_mask, dtype=bool), min_len=1):
+        if s > 0 and e < n and (e - s) <= max_gap:
+            left = out[s - 1]
+            right = out[e]
+            gap = e - s
+            for k in range(gap):
+                alpha = (k + 1) / (gap + 1)
+                out[s + k] = (1.0 - alpha) * left + alpha * right
+    return out
+
+
+def plot_hypnogram_step(
+    ax,
+    t_x: np.ndarray,
+    hyp_codes: np.ndarray,
+    *,
+    xlim: tuple[float, float] | None = None,
+    mid_x: float | None = None,
+) -> None:
+    """Plots a standardized inverted sleep-stage hypnogram (W=top .. N4=bottom)."""
+    codes = np.asarray(hyp_codes)
+    hyp_plot = np.full(len(codes), np.nan, dtype=float)
+    for code, y_val in STAGE_TO_HYP_Y.items():
+        hyp_plot[codes == code] = y_val
+    ax.step(t_x, hyp_plot, where="post", color="#222222", linewidth=1.2, zorder=2)
+    if mid_x is not None:
+        ax.axvline(mid_x, color="#555555", linestyle="--", linewidth=1.1, alpha=0.8)
+    ax.set_yticks(range(len(HYP_Y_LABELS)))
+    ax.set_yticklabels(HYP_Y_LABELS, fontsize=8.5)
+    ax.set_ylim(-0.4, 5.4)
+    ax.invert_yaxis()
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    ax.set_ylabel("Stage")
+    ax.grid(True, linestyle="--", alpha=0.3)

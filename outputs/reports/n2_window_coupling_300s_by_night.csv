@@ -1,0 +1,57 @@
+subject,recording,recording_number,candidate_intervals,usable_intervals,n_intervals,eeg_feature,ecg_feature,comparison,spearman_rho
+BB0008,BB0008_SP2,2,29,29,29,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,-0.006651065452592536
+BB0008,BB0008_SP2,2,29,29,29,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,-0.49790590326030276
+BB0008,BB0008_SP2,2,29,29,29,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,-0.17908609570499165
+BB0008,BB0008_SP2,2,29,29,29,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,0.027593004040155324
+BB0008,BB0008_SP3,3,37,29,29,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,0.04803547271316832
+BB0008,BB0008_SP3,3,37,29,29,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,-0.17036718312804358
+BB0008,BB0008_SP3,3,37,29,29,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,-0.0034487006050479825
+BB0008,BB0008_SP3,3,37,29,29,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,0.0278431804141301
+BB0008,BB0008_SP4,4,25,25,25,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,0.31929217747779887
+BB0008,BB0008_SP4,4,25,25,25,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,0.2406596177525231
+BB0008,BB0008_SP4,4,25,25,25,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,-0.10963647057972613
+BB0008,BB0008_SP4,4,25,25,25,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,0.1062129039242979
+BB0008,BB0008_SP5,5,32,26,26,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,-0.25782185365700516
+BB0008,BB0008_SP5,5,32,26,26,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,-0.19679875514550682
+BB0008,BB0008_SP5,5,32,26,26,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,-0.08616857708430412
+BB0008,BB0008_SP5,5,32,26,26,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,0.1467359139242814
+BB0008,BB0008_SP6,6,53,46,46,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,0.1638707293112971
+BB0008,BB0008_SP6,6,53,46,46,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,0.0023465500772508925
+BB0008,BB0008_SP6,6,53,46,46,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,0.005735783901373967
+BB0008,BB0008_SP6,6,53,46,46,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,0.04748676340541939
+BB0008,BB0008_SP7,7,48,45,45,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,0.33040155644422714
+BB0008,BB0008_SP7,7,48,45,45,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,0.2921733756201516
+BB0008,BB0008_SP7,7,48,45,45,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,-0.034588398231947995
+BB0008,BB0008_SP7,7,48,45,45,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,-0.17656947288210834
+BB0008,BB0008_SP8,8,41,39,39,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,0.14891678782660484
+BB0008,BB0008_SP8,8,41,39,39,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,0.13757458064117015
+BB0008,BB0008_SP8,8,41,39,39,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,-0.19710468110020368
+BB0008,BB0008_SP8,8,41,39,39,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,-0.2552637499212272
+BB0009,BB0009_SP2,2,44,22,22,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,-0.1238300096257928
+BB0009,BB0009_SP2,2,44,22,22,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,0.003414197595665757
+BB0009,BB0009_SP2,2,44,22,22,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,-0.07760774796823881
+BB0009,BB0009_SP2,2,44,22,22,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,-0.029362099322725512
+BB0009,BB0009_SP3,3,33,29,29,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,0.17206958210569592
+BB0009,BB0009_SP3,3,33,29,29,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,0.1180998043221007
+BB0009,BB0009_SP3,3,33,29,29,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,0.11635650824339325
+BB0009,BB0009_SP3,3,33,29,29,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,0.12685776733924525
+BB0009,BB0009_SP4,4,34,30,30,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,0.20251775718941128
+BB0009,BB0009_SP4,4,34,30,30,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,0.20642923714650585
+BB0009,BB0009_SP4,4,34,30,30,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,-0.12765970832731866
+BB0009,BB0009_SP4,4,34,30,30,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,0.012205327646194435
+BB0009,BB0009_SP5,5,37,28,28,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,0.05582922824302135
+BB0009,BB0009_SP5,5,37,28,28,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,0.3192082241980602
+BB0009,BB0009_SP5,5,37,28,28,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,-0.11767925561029009
+BB0009,BB0009_SP5,5,37,28,28,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,-0.040844923311364696
+BB0009,BB0009_SP6,6,46,42,42,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,0.13775492067400574
+BB0009,BB0009_SP6,6,46,42,42,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,0.19026385200537058
+BB0009,BB0009_SP6,6,46,42,42,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,0.23407796114529406
+BB0009,BB0009_SP6,6,46,42,42,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,0.10312381914662089
+BB0009,BB0009_SP7,7,44,28,28,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,0.2473634885740325
+BB0009,BB0009_SP7,7,44,28,28,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,0.4305605383846417
+BB0009,BB0009_SP7,7,44,28,28,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,-0.010683472928446588
+BB0009,BB0009_SP7,7,44,28,28,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,-0.004731434487743315
+BB0009,BB0009_SP8,8,31,29,29,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,0.004434589935024962
+BB0009,BB0009_SP8,8,31,29,29,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,0.012104796270546806
+BB0009,BB0009_SP8,8,31,29,29,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,-0.2944074984641572
+BB0009,BB0009_SP8,8,31,29,29,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,-0.47702778772297716

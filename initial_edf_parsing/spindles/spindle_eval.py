@@ -10,17 +10,31 @@ Evaluates Custom (SciPy Hilbert) vs. YASA spindle detection across five modules:
 6. Spindle Incidence Across Sleep Stages (Wake, N1, N2, N3, REM)
 """
 
-from dataclasses import dataclass, asdict
 import json
 from pathlib import Path
 import sys
+import matplotlib
+
+if "--show" not in sys.argv:
+    matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
 import numpy as np
 from scipy.signal import butter, hilbert, sosfiltfilt
 from scipy.stats import pearsonr
 import yasa
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
-from spindles import (
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from initial_edf_parsing.core.plot_caption import (
+    PLOT_CAPTIONS,
+    SPINDLES_FIG_DIR,
+    savefig_with_caption,
+)
+from initial_edf_parsing.core.reading_working import load_recording
+from initial_edf_parsing.spindles.spindles import (
     create_spindle_mask,
     detect_custom_spindles,
     detect_custom_spindles_bridged,
@@ -37,10 +51,7 @@ def compute_sample_metrics(
     valid_mask: np.ndarray,
     fs: int,
 ) -> dict:
-    """Computes sample-by-sample classification metrics restricted to valid (clean N2) samples.
-
-    Treats YASA as the reference standard and Custom as the predicted binary mask.
-    """
+    """Computes sample-by-sample classification metrics restricted to valid (clean N2) samples."""
     n_samples = len(valid_mask)
     c_mask = create_spindle_mask(n_samples, custom_spindles, as_int=False)[valid_mask]
     y_mask = create_spindle_mask(n_samples, yasa_spindles, as_int=False)[valid_mask]
@@ -57,14 +68,12 @@ def compute_sample_metrics(
     f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
     iou_global = tp / (tp + fp + fn) if (tp + fp + fn) > 0 else 0.0
 
-    # Cohen's Kappa (accounts for ~97% non-spindle background imbalance)
     p_o = (tp + tn) / total if total > 0 else 0.0
     p_yes = ((tp + fp) / total) * ((tp + fn) / total) if total > 0 else 0.0
     p_no = ((tn + fn) / total) * ((tn + fp) / total) if total > 0 else 0.0
     p_e = p_yes + p_no
     kappa = (p_o - p_e) / (1.0 - p_e) if (1.0 - p_e) > 0 else 0.0
 
-    # Matthews Correlation Coefficient (MCC)
     denom = np.sqrt(float(tp + fp) * float(tp + fn) * float(tn + fp) * float(tn + fn))
     mcc = ((tp * tn) - (fp * fn)) / denom if denom > 0 else 0.0
 
@@ -100,10 +109,7 @@ def match_spindle_events(
     yasa_spindles: list[dict],
     iou_thresh: float = 0.2,
 ) -> dict:
-    """Performs 1-to-1 greedy bipartite matching sorted by descending IoU (Lacourse et al., 2019).
-
-    Also tracks split/merged events (where one spindle in detector A overlaps multiple in B).
-    """
+    """Performs 1-to-1 greedy bipartite matching sorted by descending IoU (Lacourse et al., 2019)."""
     candidates = []
     any_overlap_custom = set()
     any_overlap_yasa = set()
@@ -117,7 +123,6 @@ def match_spindle_events(
                 if iou >= iou_thresh:
                     candidates.append((iou, i, j))
 
-    # Sort descending by IoU for greedy 1-to-1 assignment
     candidates.sort(key=lambda x: x[0], reverse=True)
     matched_c = set()
     matched_y = set()
@@ -196,7 +201,6 @@ def compute_boundary_metrics(matches: list[dict], fs: int) -> dict:
             "std_ms": round(float(np.std(a)), 1),
             "median_ms": round(float(np.median(a)), 1),
             "mae_ms": round(float(np.mean(np.abs(a))), 1),
-            "values": [round(float(x), 1) for x in a],
         }
 
     return {
@@ -235,91 +239,70 @@ def compute_feature_agreement(matches: list[dict]) -> dict:
             "loa_upper": round(mean_diff + 1.96 * std_diff, 3),
             "pearson_r": round(float(r_val), 4),
             "p_value": float(p_val),
-            "custom_values": [round(float(x), 3) for x in c_vals],
-            "yasa_values": [round(float(x), 3) for x in y_vals],
         }
     return out
 
 
 # ==============================================================================
-# Module 5: Parameter Sensitivity Curves (Threshold & IoU Sweeps)
+# Module 5: Parameter Sensitivity Curves (Threshold Sweep)
 # ==============================================================================
 def run_parameter_sweeps(
     signal: np.ndarray,
     fs: int,
     is_n2: np.ndarray,
     yasa_spindles: list[dict],
-    custom_default_spindles: list[dict],
-    bridged_default_spindles: list[dict] | None = None,
     freq_range=(11, 16),
     duration=(0.5, 2.5),
     max_dip_sec=0.2,
     min_part_sec=0.05,
     peak_offset_std=0.5,
 ) -> dict:
-    """Runs fast sweeps over:
-    1. Detector `std_thresh` (from 0.75 to 3.0 SD) -> Precision-Recall & F1 curve for Custom & Bridged.
-    2. Event matching `iou_thresh` (from 0.05 to 0.85) -> F1 stability curve.
-    """
-    # Precompute sigma & envelope once for fast threshold sweeping
+    """Sweeps detector `std_thresh` (0.75 to 3.0 SD) for Custom & Bridged against YASA."""
     sos = butter(4, freq_range, btype="bandpass", fs=fs, output="sos")
     sigma = sosfiltfilt(sos, signal)
     envelope = np.abs(hilbert(sigma))
     env_mean = float(np.mean(envelope[is_n2]))
     env_std = float(np.std(envelope[is_n2]))
 
-    min_samples = int(duration[0] * fs)
-    max_samples = int(duration[1] * fs)
-    min_part_samples = int(min_part_sec * fs)
-    max_dip_samples = int(max_dip_sec * fs)
-
     std_grid = np.round(np.arange(0.75, 3.05, 0.25), 2)
     threshold_sweep = []
 
     for std_val in std_grid:
-        thresh = env_mean + std_val * env_std
-        high_thresh = env_mean + (std_val + peak_offset_std) * env_std
-        above = (envelope > thresh) & is_n2
-        diff = np.diff(above.astype(np.int8))
-        starts = np.where(diff == 1)[0] + 1
-        ends = np.where(diff == -1)[0] + 1
-        if above[0]:
-            starts = np.insert(starts, 0, 0)
-        if above[-1]:
-            ends = np.append(ends, len(above))
-
-        sp_list = [
-            {"start": int(s), "end": int(e), "dur": float((e - s) / fs)}
-            for s, e in zip(starts, ends)
-            if min_samples <= (e - s) <= max_samples
-        ]
+        std_f = float(std_val)
+        high_f = std_f + peak_offset_std
+        sp_list = detect_custom_spindles(
+            signal,
+            fs,
+            is_n2,
+            freq_range=freq_range,
+            std_thresh=std_f,
+            duration=duration,
+            sigma=sigma,
+            envelope=envelope,
+            compute_spectral=False,
+        )
+        b_list = detect_custom_spindles_bridged(
+            signal,
+            fs,
+            is_n2,
+            freq_range=freq_range,
+            std_thresh=std_f,
+            peak_std_thresh=high_f,
+            max_dip_sec=max_dip_sec,
+            min_part_sec=min_part_sec,
+            duration=duration,
+            sigma=sigma,
+            envelope=envelope,
+            compute_spectral=False,
+        )
         ev = match_spindle_events(sp_list, yasa_spindles, iou_thresh=0.2)
-
-        # Bridged segments at this std_val
-        raw_segs = [(int(s), int(e)) for s, e in zip(starts, ends) if (e - s) >= min_part_samples]
-        merged_segs: list[tuple[int, int]] = []
-        for s, e in raw_segs:
-            if merged_segs:
-                prev_s, prev_e = merged_segs[-1]
-                if (s - prev_e) <= max_dip_samples and np.all(is_n2[prev_e:s]):
-                    comb_peak = max(float(np.max(envelope[prev_s:prev_e])), float(np.max(envelope[s:e])))
-                    if comb_peak >= high_thresh:
-                        merged_segs[-1] = (prev_s, e)
-                        continue
-            merged_segs.append((s, e))
-
-        b_list = [
-            {"start": int(s), "end": int(e), "dur": float((e - s) / fs)}
-            for s, e in merged_segs
-            if min_samples <= (e - s) <= max_samples
-        ]
         ev_b = match_spindle_events(b_list, yasa_spindles, iou_thresh=0.2)
 
         threshold_sweep.append(
             {
-                "std_thresh": float(std_val),
-                "uV_thresh": round(thresh, 2),
-                "uV_high_thresh": round(high_thresh, 2),
+                "std_thresh": std_f,
+                "uV_thresh": round(env_mean + std_f * env_std, 2),
+                "uV_high_thresh": round(env_mean + high_f * env_std, 2),
                 "count": len(sp_list),
                 "precision": ev["precision"],
                 "recall": ev["recall"],
@@ -333,40 +316,12 @@ def run_parameter_sweeps(
             }
         )
 
-    iou_grid = np.round(np.arange(0.05, 0.90, 0.05), 2)
-    iou_sweep = []
-    for iou_t in iou_grid:
-        ev = match_spindle_events(custom_default_spindles, yasa_spindles, iou_thresh=float(iou_t))
-        row = {
-            "iou_thresh": float(iou_t),
-            "tp": ev["tp"],
-            "precision": ev["precision"],
-            "recall": ev["recall"],
-            "f1": ev["f1"],
-        }
-        if bridged_default_spindles is not None:
-            ev_b = match_spindle_events(bridged_default_spindles, yasa_spindles, iou_thresh=float(iou_t))
-            row.update(
-                {
-                    "bridged_tp": ev_b["tp"],
-                    "bridged_precision": ev_b["precision"],
-                    "bridged_recall": ev_b["recall"],
-                    "bridged_f1": ev_b["f1"],
-                }
-            )
-        iou_sweep.append(row)
-
-    return {
-        "threshold_sweep": threshold_sweep,
-        "iou_sweep": iou_sweep,
-    }
+    return {"threshold_sweep": threshold_sweep}
 
 
 # ==============================================================================
 # Module 6: Spindle Incidence Across Sleep Stages
 # ==============================================================================
-# Guildford hypnogram codes (see pyeeg/datatools/io/special/guildford.py):
-# 0: REM, 1: NREM1, 2: NREM2, 3: NREM3, 4: NREM4, 5: WAKE, 9: Unscored
 STAGE_GROUPS = [
     ("N1", (1,)),
     ("N2", (2,)),
@@ -391,17 +346,28 @@ def compute_stage_comparison(
     all_codes = tuple(c for _, codes in STAGE_GROUPS for c in codes)
     valid = clean & np.isin(hypnogram, all_codes)
 
-    custom = detect_custom_spindles(signal, fs, is_n2, std_thresh=std_thresh, detect_mask=valid)
-    bridged = detect_custom_spindles_bridged(
-        signal, fs, is_n2, std_thresh=std_thresh, peak_std_thresh=std_thresh + 0.5, detect_mask=valid
-    )
     sos = butter(4, (11, 16), btype="bandpass", fs=fs, output="sos")
-    env = np.abs(hilbert(sosfiltfilt(sos, signal)))
+    sigma = sosfiltfilt(sos, signal)
+    env = np.abs(hilbert(sigma))
     env_mean = float(np.mean(env[is_n2]))
     env_std = float(np.std(env[is_n2]))
     custom_thresh_uv = env_mean + std_thresh * env_std
     custom_high_thresh_uv = env_mean + (std_thresh + 0.5) * env_std
-    del env
+
+    custom = detect_custom_spindles(
+        signal, fs, is_n2, std_thresh=std_thresh, detect_mask=valid, sigma=sigma, envelope=env
+    )
+    bridged = detect_custom_spindles_bridged(
+        signal,
+        fs,
+        is_n2,
+        std_thresh=std_thresh,
+        peak_std_thresh=std_thresh + 0.5,
+        detect_mask=valid,
+        sigma=sigma,
+        envelope=env,
+    )
+    del sigma, env
 
     # Calibrate YASA's RMS threshold to the N2 baseline (same as Custom) so N2 counts match
     import mne
@@ -512,118 +478,153 @@ def compute_stage_comparison(
 
 
 # ==============================================================================
-# Helper: Extract Representative Waveform Windows for Interactive Web App
+# Static Comparison Figure (Canonical Agreement vs. Dip-Bridging Recovery)
 # ==============================================================================
-def extract_example_windows(
+def plot_spindle_comparison_figure(
     signal: np.ndarray,
     fs: int,
     is_n2: np.ndarray,
-    event_results: dict,
-    freq_range=(11, 16),
-    std_thresh=1.5,
-) -> dict:
-    """Extracts 5-second signal + intermediate detection feature windows for:
-    - True Positive (High IoU agreement)
-    - Boundary Difference (Custom wider/narrower than YASA)
-    - Custom-Only (False Positive relative to YASA)
-    - YASA-Only (False Negative relative to YASA)
-    """
-    sos = butter(4, freq_range, btype="bandpass", fs=fs, output="sos")
+    custom_spindles: list[dict],
+    bridged_spindles: list[dict],
+    yasa_spindles: list[dict],
+    event_metrics: dict,
+    bridged_event_metrics: dict,
+    out_path: Path | None = None,
+) -> Path:
+    """Renders a 2-panel comparison: (A) canonical agreement, (B) dip-bridging recovery."""
+    sos = butter(4, (11, 16), btype="bandpass", fs=fs, output="sos")
     sigma = sosfiltfilt(sos, signal)
     envelope = np.abs(hilbert(sigma))
-    custom_thresh = float(np.mean(envelope[is_n2]) + std_thresh * np.std(envelope[is_n2]))
+    env_mean = float(np.mean(envelope[is_n2]))
+    env_std = float(np.std(envelope[is_n2]))
+    thresh_15 = env_mean + 1.5 * env_std
+    thresh_20 = env_mean + 2.0 * env_std
 
-    # Compute YASA's 3 decision streams on the signal for transparent visual explanation:
-    # 1. Moving RMS (0.3s window, 0.1s step interpolated) -> here exact 300ms sliding RMS
-    win_rms = int(0.3 * fs)
-    sigma_sq = sigma ** 2
-    kernel = np.ones(win_rms) / win_rms
-    moving_rms = np.sqrt(np.convolve(sigma_sq, kernel, mode="same"))
-    yasa_rms_thresh = float(np.mean(moving_rms[is_n2]) + 1.5 * np.std(moving_rms[is_n2]))
-
-    def _pack_window(center_sample: int, title: str, subtitle: str) -> dict:
-        half_win = int(2.5 * fs)  # 5-second total window
-        s_idx = max(0, center_sample - half_win)
-        e_idx = min(len(signal), center_sample + half_win)
-        t_sec = np.round((np.arange(s_idx, e_idx) - s_idx) / fs, 4).tolist()
-
-        c_spans = [
-            [round((sp["start"] - s_idx) / fs, 3), round((sp["end"] - s_idx) / fs, 3), sp["freq"], sp["dur"]]
-            for m in event_results["matches"]
-            for sp in [m["custom"]]
-            if sp["end"] > s_idx and sp["start"] < e_idx
-        ] + [
-            [round((sp["start"] - s_idx) / fs, 3), round((sp["end"] - s_idx) / fs, 3), sp["freq"], sp["dur"]]
-            for sp in event_results["unmatched_custom"]
-            if sp["end"] > s_idx and sp["start"] < e_idx
-        ]
-
-        y_spans = [
-            [round((sp["start"] - s_idx) / fs, 3), round((sp["end"] - s_idx) / fs, 3), sp["freq"], sp["dur"]]
-            for m in event_results["matches"]
-            for sp in [m["yasa"]]
-            if sp["end"] > s_idx and sp["start"] < e_idx
-        ] + [
-            [round((sp["start"] - s_idx) / fs, 3), round((sp["end"] - s_idx) / fs, 3), sp["freq"], sp["dur"]]
-            for sp in event_results["unmatched_yasa"]
-            if sp["end"] > s_idx and sp["start"] < e_idx
-        ]
-
-        return {
-            "title": title,
-            "subtitle": subtitle,
-            "abs_time_sec": round(s_idx / fs, 1),
-            "t": t_sec,
-            "raw": np.round(signal[s_idx:e_idx], 2).tolist(),
-            "sigma": np.round(sigma[s_idx:e_idx], 2).tolist(),
-            "envelope": np.round(envelope[s_idx:e_idx], 2).tolist(),
-            "moving_rms": np.round(moving_rms[s_idx:e_idx], 2).tolist(),
-            "custom_thresh": round(custom_thresh, 2),
-            "yasa_rms_thresh": round(yasa_rms_thresh, 2),
-            "custom_spans": c_spans,
-            "yasa_spans": y_spans,
-        }
-
-    examples = {}
-    matches = event_results["matches"]
-    if matches:
-        # Best agreement (highest IoU)
-        best_m = max(matches, key=lambda m: m["iou"])
-        mid = (best_m["custom"]["start"] + best_m["custom"]["end"]) // 2
-        examples["high_agreement"] = _pack_window(
-            mid,
-            f"True Positive (High Agreement, IoU = {best_m['iou']:.2f})",
-            "Both detectors capture the spindle with nearly identical onset and offset.",
+    # Panel A: high-IoU match shared by Custom, Bridged, and YASA
+    matched_y_custom = {m["yasa_idx"]: m for m in event_metrics["matches"]}
+    matched_y_bridged = {m["yasa_idx"]: m for m in bridged_event_metrics["matches"]}
+    shared_y_idxs = [
+        y_idx
+        for y_idx in matched_y_custom
+        if y_idx in matched_y_bridged and matched_y_custom[y_idx]["iou"] >= 0.75
+    ]
+    if shared_y_idxs:
+        best_y_idx = max(
+            shared_y_idxs,
+            key=lambda yi: matched_y_custom[yi]["iou"] + 0.01 * matched_y_custom[yi]["yasa"]["peak_amp"],
         )
-        # Boundary discrepancy (moderate IoU ~0.35-0.55)
-        mod_matches = [m for m in matches if 0.3 <= m["iou"] <= 0.6]
-        boundary_m = mod_matches[0] if mod_matches else min(matches, key=lambda m: m["iou"])
-        mid_b = (boundary_m["custom"]["start"] + boundary_m["custom"]["end"]) // 2
-        examples["boundary_diff"] = _pack_window(
-            mid_b,
-            f"Boundary Discrepancy (Matched, IoU = {boundary_m['iou']:.2f})",
-            "YASA's soft-thresholding extends or trims boundaries compared to hard Hilbert thresholding.",
-        )
+        m_a = matched_y_custom[best_y_idx]
+    else:
+        m_a = max(event_metrics["matches"], key=lambda m: m["iou"])
 
-    if event_results["unmatched_custom"]:
-        fp_sp = event_results["unmatched_custom"][len(event_results["unmatched_custom"]) // 2]
-        mid_fp = (fp_sp["start"] + fp_sp["end"]) // 2
-        examples["custom_only"] = _pack_window(
-            mid_fp,
-            "Custom-Only Detection (Unmatched by YASA)",
-            "Crosses the 1.5 SD Hilbert envelope threshold for >0.5s, but fails YASA's multi-feature (rel_pow / corr) criteria.",
-        )
+    # Panel B: YASA event matched by Bridged (IoU >= 0.5) that Custom missed or fragmented
+    recovery_candidates = [
+        m
+        for y_idx, m in matched_y_bridged.items()
+        if m["iou"] >= 0.5 and y_idx not in matched_y_custom
+    ]
+    if recovery_candidates:
+        m_b = max(recovery_candidates, key=lambda m: (m["iou"], m["yasa"]["dur"]))
+    else:
+        m_b = min(event_metrics["matches"], key=lambda m: m["iou"])
 
-    if event_results["unmatched_yasa"]:
-        fn_sp = event_results["unmatched_yasa"][len(event_results["unmatched_yasa"]) // 2]
-        mid_fn = (fn_sp["start"] + fn_sp["end"]) // 2
-        examples["yasa_only"] = _pack_window(
-            mid_fn,
-            "YASA-Only Detection (Missed by Custom)",
-            "Strong relative sigma power and covariance detected by YASA, or Custom stay above hard threshold was <0.5s.",
-        )
+    half_win = int(2.5 * fs)
 
-    return examples
+    def _window_slice(sp: dict) -> tuple[int, int, np.ndarray]:
+        mid = (sp["start"] + sp["end"]) // 2
+        s0 = max(0, mid - half_win)
+        e0 = min(len(signal), mid + half_win)
+        t_rel = (np.arange(s0, e0) - s0) / float(fs)
+        return s0, e0, t_rel
+
+    def _draw_spans(ax, sp_list, s0, e0, color, edge, ls="-", alpha=0.25, label=None, y_box=None, tag=None):
+        used_lbl = False
+        for sp in sp_list:
+            if sp["end"] > s0 and sp["start"] < e0:
+                xs = max(0.0, (sp["start"] - s0) / fs)
+                xe = min((e0 - s0) / fs, (sp["end"] - s0) / fs)
+                lbl = label if (label and not used_lbl) else None
+                used_lbl = True
+                if ls == "--":
+                    ax.axvspan(xs, xe, facecolor="none", edgecolor=edge, linestyle="--", linewidth=1.8, label=lbl, zorder=4)
+                else:
+                    ax.axvspan(xs, xe, facecolor=color, edgecolor=edge, alpha=alpha, linewidth=1.0, label=lbl, zorder=2)
+                if tag is not None and y_box is not None:
+                    ax.text(
+                        0.5 * (xs + xe),
+                        y_box,
+                        f"{tag} ({sp['dur']:.2f}s)",
+                        ha="center",
+                        va="center",
+                        fontsize=7.3,
+                        fontweight="bold",
+                        color=edge,
+                        bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor=edge, alpha=0.88),
+                        zorder=5,
+                    )
+
+    fig = plt.figure(figsize=(14.0, 5.8))
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.35, 1.0], hspace=0.12, wspace=0.18)
+    ax_a_eeg = fig.add_subplot(gs[0, 0])
+    ax_a_env = fig.add_subplot(gs[1, 0], sharex=ax_a_eeg)
+    ax_b_eeg = fig.add_subplot(gs[0, 1])
+    ax_b_env = fig.add_subplot(gs[1, 1], sharex=ax_b_eeg)
+
+    for (ax_e, ax_v, sp_center, title) in [
+        (
+            ax_a_eeg,
+            ax_a_env,
+            m_a["yasa"],
+            f"A. Canonical Agreement (t ≈ {0.5 * (m_a['yasa']['start'] + m_a['yasa']['end']) / fs:.1f} s, IoU = {m_a['iou']:.2f})",
+        ),
+        (
+            ax_b_eeg,
+            ax_b_env,
+            m_b["yasa"],
+            f"B. Dip-Bridging Recovery (t ≈ {0.5 * (m_b['yasa']['start'] + m_b['yasa']['end']) / fs:.1f} s, Bridged IoU = {m_b['iou']:.2f})",
+        ),
+    ]:
+        s0, e0, t_rel = _window_slice(sp_center)
+        eeg_w = signal[s0:e0]
+        env_w = envelope[s0:e0]
+        ylim_e = max(45.0, float(np.max(np.abs(eeg_w))) * 1.25)
+
+        ax_e.plot(t_rel, eeg_w, color="#1e293b", lw=0.95, label="Raw C3 EEG", zorder=3)
+        _draw_spans(ax_e, custom_spindles, s0, e0, "#f59e0b", "#d97706", alpha=0.28, label="Custom (1.5 SD)")
+        _draw_spans(ax_e, bridged_spindles, s0, e0, "#10b981", "#059669", alpha=0.18, label="Bridged (1.5/2.0 SD)")
+        _draw_spans(ax_e, yasa_spindles, s0, e0, "none", "#0284c7", ls="--", label="YASA Reference")
+        ax_e.set_xlim(0.0, t_rel[-1])
+        ax_e.set_ylim(-ylim_e, ylim_e)
+        ax_e.set_title(title, fontsize=10.5, fontweight="bold")
+        ax_e.grid(True, ls="--", alpha=0.3)
+        ax_e.tick_params(labelbottom=False)
+        ax_e.legend(loc="upper right", fontsize=7.6, ncol=2, framealpha=0.92)
+
+        ax_v.plot(t_rel, env_w, color="#dc2626", lw=1.35, label="Hilbert Env (11–16 Hz)", zorder=3)
+        ax_v.axhline(thresh_15, color="#f59e0b", ls="--", lw=1.1, label=f"1.5 SD ({thresh_15:.1f} µV)")
+        ax_v.axhline(thresh_20, color="#059669", ls=":", lw=1.2, label=f"2.0 SD ({thresh_20:.1f} µV)")
+        _draw_spans(ax_v, custom_spindles, s0, e0, "#f59e0b", "#d97706", alpha=0.20)
+        _draw_spans(ax_v, bridged_spindles, s0, e0, "#10b981", "#059669", alpha=0.15)
+        _draw_spans(ax_v, yasa_spindles, s0, e0, "none", "#0284c7", ls="--")
+        ax_v.set_ylim(0.0, max(thresh_20 * 1.4, float(np.max(env_w)) * 1.18))
+        ax_v.set_xlabel("Time within 5 s Clean N2 Window (s)")
+        ax_v.grid(True, ls="--", alpha=0.3)
+        ax_v.legend(loc="upper right", fontsize=7.6, framealpha=0.92)
+
+    ax_a_eeg.set_ylabel("EEG (µV)")
+    ax_a_env.set_ylabel("Envelope (µV)")
+    fig.suptitle(
+        "BB0008_SP2.edf (C3, Clean N2) — Standard Custom vs. Dip-Bridged vs. YASA",
+        fontsize=12.0,
+        fontweight="bold",
+    )
+    fig.subplots_adjust(left=0.06, right=0.98, top=0.88, bottom=0.10)
+    target_path = out_path or (SPINDLES_FIG_DIR / "spindle_comparison_yasa.png")
+    savefig_with_caption(fig, target_path, *PLOT_CAPTIONS["spindle_comparison_yasa"], dpi=150)
+    if "--show" in sys.argv:
+        plt.show()
+    plt.close(fig)
+    return target_path
 
 
 # ==============================================================================
@@ -636,16 +637,28 @@ def run_full_modular_comparison(
     std_thresh: float = 1.5,
 ) -> dict:
     """Runs the complete benchmark (Custom & Bridged vs. YASA) on a recording and returns a structured dict."""
-    from reading_working import load_recording
-
     signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
     is_n2 = (hypnogram == 2) & (artefacts[:, art_idx] == 0)
     n2_minutes = float(np.sum(is_n2) / fs / 60.0)
 
-    custom_spindles = detect_custom_spindles(signal, fs, is_n2, std_thresh=std_thresh)
-    bridged_spindles = detect_custom_spindles_bridged(
-        signal, fs, is_n2, std_thresh=std_thresh, peak_std_thresh=std_thresh + 0.5
+    sos = butter(4, (11, 16), btype="bandpass", fs=fs, output="sos")
+    sigma = sosfiltfilt(sos, signal)
+    envelope = np.abs(hilbert(sigma))
+
+    custom_spindles = detect_custom_spindles(
+        signal, fs, is_n2, std_thresh=std_thresh, sigma=sigma, envelope=envelope
     )
+    bridged_spindles = detect_custom_spindles_bridged(
+        signal,
+        fs,
+        is_n2,
+        std_thresh=std_thresh,
+        peak_std_thresh=std_thresh + 0.5,
+        sigma=sigma,
+        envelope=envelope,
+    )
+    del sigma, envelope
+
     yasa_spindles = detect_yasa_spindles(signal, fs, hypnogram, artefacts, art_idx)
 
     sample_metrics = compute_sample_metrics(custom_spindles, yasa_spindles, is_n2, fs)
@@ -660,18 +673,17 @@ def run_full_modular_comparison(
     feature_metrics = compute_feature_agreement(event_metrics["matches"])
     bridged_feature_metrics = compute_feature_agreement(bridged_event_metrics["matches"])
 
-    sweeps = run_parameter_sweeps(
-        signal, fs, is_n2, yasa_spindles, custom_spindles, bridged_default_spindles=bridged_spindles
-    )
-    examples = extract_example_windows(signal, fs, is_n2, event_metrics, std_thresh=std_thresh)
+    sweeps = run_parameter_sweeps(signal, fs, is_n2, yasa_spindles)
     stage_metrics = compute_stage_comparison(
         signal, fs, hypnogram, artefacts, art_idx, std_thresh=std_thresh, iou_thresh=iou_thresh
     )
 
     def _compact_ev(ev_dict: dict) -> dict:
-        out = {k: v for k, v in ev_dict.items() if k not in ("matches", "unmatched_custom", "unmatched_yasa")}
-        out["ious"] = [m["iou"] for m in ev_dict["matches"]]
-        return out
+        return {
+            k: v
+            for k, v in ev_dict.items()
+            if k not in ("matches", "unmatched_custom", "unmatched_yasa")
+        }
 
     return {
         "metadata": {
@@ -692,15 +704,28 @@ def run_full_modular_comparison(
         "feature_level": feature_metrics,
         "bridged_feature_level": bridged_feature_metrics,
         "sweeps": sweeps,
-        "examples": examples,
         "stage_level": stage_metrics,
+        "_plot_context": (
+            signal,
+            fs,
+            is_n2,
+            custom_spindles,
+            bridged_spindles,
+            yasa_spindles,
+            event_metrics,
+            bridged_event_metrics,
+        ),
     }
 
 
 if __name__ == "__main__":
     print("Running full modular comparison on BB0008_SP2.edf (C3)...")
-    report = run_full_modular_comparison("BB0008_SP2.edf", "C3")
+    full = run_full_modular_comparison("BB0008_SP2.edf", "C3")
+    plot_ctx = full.pop("_plot_context")
+    fig_path = plot_spindle_comparison_figure(*plot_ctx)
+    print(f"Saved spindle comparison figure to {fig_path}")
 
+    report = full
     m = report["metadata"]
     s = report["sample_level"]
     sb = report["bridged_sample_level"]
@@ -708,13 +733,11 @@ if __name__ == "__main__":
     eb = report["bridged_event_level"]
     b = report["boundary_level"]
     bb = report["bridged_boundary_level"]
-    f = report["feature_level"]
-    fb = report["bridged_feature_level"]
 
     print("\n" + "=" * 78)
     print(f" MODULAR SPINDLE BENCHMARK: {m['edf_name']} ({m['channel']}) | Clean N2: {m['clean_n2_minutes']} min")
     print("=" * 78)
-    print(f" [1] SAMPLE-LEVEL (Point-by-Point on Clean N2 vs. YASA)")
+    print(" [1] SAMPLE-LEVEL (Point-by-Point on Clean N2 vs. YASA)")
     print(f"     Custom:  Prec: {s['precision']*100:5.1f}% | Rec: {s['recall']*100:5.1f}% | F1: {s['f1']:.3f} | κ: {s['cohen_kappa']:.3f} | MCC: {s['mcc']:.3f}")
     print(f"     Bridged: Prec: {sb['precision']*100:5.1f}% | Rec: {sb['recall']*100:5.1f}% | F1: {sb['f1']:.3f} | κ: {sb['cohen_kappa']:.3f} | MCC: {sb['mcc']:.3f}")
     print("-" * 78)
@@ -724,7 +747,7 @@ if __name__ == "__main__":
     print(f"     Bridged: TP={eb['tp']:3d} | FP={eb['fp']:3d} | FN={eb['fn']:3d} | Prec={eb['precision']*100:5.1f}% | Rec={eb['recall']*100:5.1f}% | F1={eb['f1']:.3f} | IoU={eb['mean_iou']:.3f}")
     print("-" * 78)
     if b and bb:
-        print(f" [3] BOUNDARY PRECISION (Method - YASA on Matched Spindles)")
+        print(" [3] BOUNDARY PRECISION (Method - YASA on Matched Spindles)")
         print(f"     Custom  Onset: {b['onset_error']['mean_ms']:+6.1f} ± {b['onset_error']['std_ms']:.1f} ms | Offset: {b['offset_error']['mean_ms']:+6.1f} ± {b['offset_error']['std_ms']:.1f} ms | Dur: {b['duration_error']['mean_ms']:+6.1f} ms")
         print(f"     Bridged Onset: {bb['onset_error']['mean_ms']:+6.1f} ± {bb['onset_error']['std_ms']:.1f} ms | Offset: {bb['offset_error']['mean_ms']:+6.1f} ± {bb['offset_error']['std_ms']:.1f} ms | Dur: {bb['duration_error']['mean_ms']:+6.1f} ms")
         print("-" * 78)
@@ -739,7 +762,7 @@ if __name__ == "__main__":
         )
     print("=" * 78)
 
-    reports_dir = Path(__file__).resolve().parents[2] / "outputs" / "reports"
+    reports_dir = PROJECT_ROOT / "outputs" / "reports"
     out_path = (reports_dir / "spindle_comparison_report.json") if reports_dir.exists() else (Path(__file__).resolve().parent / "spindle_comparison_report.json")
     with open(out_path, "w") as fp:
         json.dump(report, fp, indent=2)

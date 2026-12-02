@@ -36,7 +36,6 @@ import subprocess
 import warnings
 import numpy as np
 import pandas as pd
-import pyeeg
 import neurokit2 as nk
 
 ### CONFIGURATION #############################################################
@@ -561,6 +560,8 @@ def segment_and_analyze(ecg, hyp, fs, fs_int, splitting):
 
 
 def main():
+    import pyeeg
+
     args = parse_args()
     print(args)
 

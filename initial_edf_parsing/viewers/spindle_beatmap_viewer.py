@@ -1,19 +1,25 @@
-"""Interactively browse full-recording scalp spindle beatmaps."""
+"""Interactively browse full-recording scalp YASA (11–16 Hz) spindle event rasters."""
 
 import argparse
 from pathlib import Path
 import sys
 
 import matplotlib.pyplot as plt
-from matplotlib.colors import Normalize
+from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator
 from matplotlib.widgets import Button
 import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CORE_DIR = PROJECT_ROOT / "initial_edf_parsing" / "core"
-sys.path.insert(0, str(CORE_DIR))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from spindle_beatmap import build_spindle_beat_map
+from initial_edf_parsing.core.spindle_beatmap import (
+    FAST_COLOR,
+    SLOW_COLOR,
+    compute_shared_hist_xmax,
+    plot_spindle_raster,
+)
 
 CHANNELS = ("Fp1", "F3", "C3", "C4", "P3")
 CHANNEL_TITLES = {
@@ -25,6 +31,7 @@ CHANNEL_TITLES = {
 }
 EVENT_CACHE_DIR = PROJECT_ROOT / "outputs" / "spindle_beatmap_events"
 F_MIN, F_MAX = 10.75, 16.25
+HIST_BIN_HZ = 0.25
 
 
 def _load_event_cache(cache_path: Path) -> dict:
@@ -32,8 +39,7 @@ def _load_event_cache(cache_path: Path) -> dict:
         expected = {"sleep_duration_h"}
         for channel in CHANNELS:
             expected.update(
-                f"{channel}_{field}"
-                for field in ("time_h", "frequency_hz", "amplitude_uv")
+                f"{channel}_{field}" for field in ("time_h", "frequency_hz")
             )
         missing = expected.difference(data.files)
         if missing:
@@ -45,7 +51,6 @@ def _load_event_cache(cache_path: Path) -> dict:
                 channel: {
                     "time_h": data[f"{channel}_time_h"].copy(),
                     "frequency_hz": data[f"{channel}_frequency_hz"].copy(),
-                    "amplitude_uv": data[f"{channel}_amplitude_uv"].copy(),
                 }
                 for channel in CHANNELS
             },
@@ -64,7 +69,7 @@ def _load_all_caches() -> list[dict]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Browse full-recording scalp spindle beatmaps."
+        description="Browse full-recording scalp YASA (11–16 Hz) spindle event rasters."
     )
     parser.add_argument(
         "--recording",
@@ -80,85 +85,120 @@ def main() -> None:
             f"Available: {', '.join(stems)}"
         )
 
-    amplitude_arrays = [
-        recording["events"][channel]["amplitude_uv"]
-        for recording in recordings
-        for channel in CHANNELS
-        if len(recording["events"][channel]["amplitude_uv"])
-    ]
-    amplitudes = (
-        np.concatenate(amplitude_arrays)
-        if amplitude_arrays
-        else np.array([], dtype=float)
-    )
-    vmax = float(np.percentile(amplitudes, 98)) if len(amplitudes) else 1.0
-    if not np.isfinite(vmax) or vmax <= 0:
-        vmax = 1.0
-    norm = Normalize(vmin=0.0, vmax=vmax)
-
     recording_idx = stems.index(args.recording) if args.recording else 0
 
-    fig, axes = plt.subplots(
-        len(CHANNELS), 1, figsize=(14, 12), sharex=True, sharey=True
+    fig = plt.figure(figsize=(14.5, 11.5))
+    gs = fig.add_gridspec(
+        len(CHANNELS),
+        2,
+        width_ratios=[11.0, 1.5],
+        left=0.11,
+        right=0.96,
+        top=0.92,
+        bottom=0.15,
+        wspace=0.04,
+        hspace=0.32,
     )
-    fig.subplots_adjust(left=0.14, right=0.90, top=0.93, bottom=0.18, hspace=0.27)
-    mappable = plt.cm.ScalarMappable(norm=norm, cmap="inferno")
-    colorbar = fig.colorbar(
-        mappable, ax=axes, location="right", shrink=0.95, pad=0.02
-    )
-    colorbar.set_label("Peak spindle amplitude (µV; shared scale)")
+    main_axes: list[plt.Axes] = []
+    hist_axes: list[plt.Axes] = []
+    for row_idx in range(len(CHANNELS)):
+        share_x = main_axes[0] if main_axes else None
+        ax = fig.add_subplot(gs[row_idx, 0], sharex=share_x)
+        hist_ax = fig.add_subplot(gs[row_idx, 1], sharey=ax)
+        main_axes.append(ax)
+        hist_axes.append(hist_ax)
 
     buttons = {
         "prev_recording": Button(
-            plt.axes([0.38, 0.045, 0.14, 0.045]), "◀ Recording", color="#e2e8f0"
+            plt.axes([0.38, 0.04, 0.14, 0.045]), "◀ Recording", color="#e2e8f0"
         ),
         "next_recording": Button(
-            plt.axes([0.54, 0.045, 0.14, 0.045]), "Recording ▶", color="#e2e8f0"
+            plt.axes([0.54, 0.04, 0.14, 0.045]), "Recording ▶", color="#e2e8f0"
         ),
     }
+
+    legend_handles = [
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color="none",
+            markerfacecolor=SLOW_COLOR,
+            markersize=6.5,
+            label="Slow (<13 Hz)",
+        ),
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color="none",
+            markerfacecolor=FAST_COLOR,
+            markersize=6.5,
+            label="Fast (≥13 Hz)",
+        ),
+    ]
 
     def render() -> None:
         recording = recordings[recording_idx]
         duration_h = recording["sleep_duration_h"]
+        hist_xmax = compute_shared_hist_xmax(
+            [recording["events"][ch]["frequency_hz"] for ch in CHANNELS],
+            f_min=F_MIN,
+            f_max=F_MAX,
+            hist_bin_hz=HIST_BIN_HZ,
+        )
 
-        for ax, channel in zip(axes, CHANNELS):
+        for row_idx, (ax, hist_ax, channel) in enumerate(
+            zip(main_axes, hist_axes, CHANNELS)
+        ):
             events = recording["events"][channel]
-            n_events = len(events["time_h"])
-            beat_map = build_spindle_beat_map(
+            ax.clear()
+            hist_ax.clear()
+            stats = plot_spindle_raster(
+                ax,
                 events["time_h"],
                 events["frequency_hz"],
-                events["amplitude_uv"],
                 t_max_h=duration_h,
                 f_min=F_MIN,
                 f_max=F_MAX,
-                n_x=2400,
-                n_y=220,
-                sigma_y_hz=0.16,
+                marker_size=11.0,
+                alpha=0.68,
+                hist_ax=hist_ax,
+                hist_bin_hz=HIST_BIN_HZ,
+                hist_xmax=hist_xmax,
+                show_ref_label=(row_idx == 0),
             )
-
-            ax.clear()
-            ax.imshow(
-                beat_map,
-                origin="lower",
-                aspect="auto",
-                extent=[0.0, duration_h, F_MIN, F_MAX],
-                cmap="inferno",
-                norm=norm,
-                interpolation="bilinear",
+            ax.set_ylabel(f"{CHANNEL_TITLES[channel]}\nFreq (Hz)", fontsize=9.0)
+            ax.set_title(
+                f"{CHANNEL_TITLES[channel]} — {stats['total']} spindles "
+                f"(slow <13 Hz: {stats['slow']} [{stats['slow_pct']:.1f}%] · "
+                f"fast ≥13 Hz: {stats['fast']} [{stats['fast_pct']:.1f}%])",
+                fontsize=9.6,
+                fontweight="bold",
+                loc="left",
             )
-            ax.axhline(13.0, color="white", linestyle="--", linewidth=1.0, alpha=0.8)
-            ax.set_ylabel(f"{CHANNEL_TITLES[channel]}\nFrequency (Hz)")
-            ax.set_yticks(np.arange(11, 16.1, 1))
-            ax.set_title(f"{CHANNEL_TITLES[channel]} — {n_events} spindles")
-            ax.grid(axis="y", color="white", linestyle=":", linewidth=0.6, alpha=0.25)
-            ax.set_xlim(0.0, duration_h)
+            if row_idx < len(CHANNELS) - 1:
+                ax.tick_params(axis="x", labelbottom=False)
+                hist_ax.tick_params(axis="x", labelbottom=False)
+            else:
+                hist_ax.set_xlabel("Count", fontsize=8.8)
+                hist_ax.xaxis.set_major_locator(MaxNLocator(nbins=3, integer=True))
+            if row_idx == 0:
+                hist_ax.set_title("Freq dist.", fontsize=9.2, fontweight="bold")
+                ax.legend(
+                    handles=legend_handles,
+                    loc="upper right",
+                    ncol=2,
+                    fontsize=8.2,
+                    framealpha=0.92,
+                )
 
-        axes[-1].set_xlabel(
+        main_axes[-1].set_xlabel(
             "Hours after Lights-Off (full recording through Lights-On)"
         )
         fig.suptitle(
-            f"{recording['stem']} — Full-recording spindle beatmaps "
-            f"(0–{duration_h:.2f} h)",
+            f"[{recording_idx + 1}/{len(recordings)}] {recording['stem']} — "
+            f"Full-recording YASA (11–16 Hz) spindle event rasters (0–{duration_h:.2f} h)",
             fontsize=13,
             fontweight="bold",
         )
@@ -173,16 +213,16 @@ def main() -> None:
     buttons["next_recording"].on_clicked(lambda _event: step_recording(1))
 
     def on_key(event) -> None:
-        if event.key in ("[", "up"):
+        if event.key in ("[", "up", "left"):
             step_recording(-1)
-        elif event.key in ("]", "down"):
+        elif event.key in ("]", "down", "right"):
             step_recording(1)
 
     fig.canvas.mpl_connect("key_press_event", on_key)
     render()
     print(
-        f"Loaded {len(recordings)} full-recording beatmaps. "
-        "Up/Down (or [ / ]) switches recordings."
+        f"Loaded {len(recordings)} full-recording spindle rasters. "
+        "Up/Down or Left/Right (or [ / ]) switches recordings."
     )
     plt.show()
 

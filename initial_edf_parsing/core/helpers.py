@@ -1,5 +1,5 @@
 import pyedflib
-from reading_working import DATA_DIR
+from initial_edf_parsing.core.reading_working import DATA_DIR
 
 # Inspect all EDF files and list their channels & sampling rates
 for path in sorted(DATA_DIR.glob("*.edf")):

@@ -1,22 +1,31 @@
 from pathlib import Path
 import sys
-import numpy as np
+import matplotlib
+
+if "--show" not in sys.argv:
+    matplotlib.use("Agg")
+
 import matplotlib.pyplot as plt
+import numpy as np
 from scipy.signal import welch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
-from plot_caption import PLOT_CAPTIONS, PSD_FIG_DIR, savefig_with_caption
-from reading_working import load_recording
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-# 1. Load data and annotations (only C3 is read, instead of all 31 channels)
-c3_signal, fs, hypnogram, artefacts, art_idx = load_recording("BB0008_SP2.edf", "C3")
+from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, PSD_FIG_DIR, savefig_with_caption
+from initial_edf_parsing.core.reading_working import load_recording
+from initial_edf_parsing.core.spindle_beatmap import FAST_COLOR, REF_CUTOFF_HZ, SLOW_COLOR
+from initial_edf_parsing.spindles.spindles import load_yasa_spindles_csv
+
+# 1. Load data and annotations (only C3 is read)
+edf_name = "BB0008_SP2.edf"
+c3_signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, "C3")
 
 # 2. Settings
 epoch_sec = 10
 epoch_len = fs * epoch_sec
 nperseg = fs * 4  # 4-second Welch window gives 0.25 Hz resolution
-
-# One-sided frequencies (matches welch output length: nperseg // 2 + 1)
 frequencies = np.fft.rfftfreq(nperseg, 1.0 / fs)
 
 stages = {
@@ -31,21 +40,20 @@ colors = {
 }
 
 stage_psds = {s: [] for s in stages}
-sample_epochs = {}
+clean_n2_epochs: list[tuple[int, int, np.ndarray]] = []
+sample_epochs: dict[str, np.ndarray] = {}
 
-# 3. Extract clean epochs and compute PSDs
+# 3. Extract clean epochs (artefacts == 0) and compute PSDs
 n_epochs = len(c3_signal) // epoch_len
 
 for i in range(n_epochs):
     start = i * epoch_len
     end = start + epoch_len
 
-    # Skip epochs with any artifacts
-    if not np.all(artefacts[start:end, art_idx] <= 4):
+    if not np.all(artefacts[start:end, art_idx] == 0):
         continue
 
     current_stage = hypnogram[start:end]
-
     for name, stage_vals in stages.items():
         if np.all(np.isin(current_stage, stage_vals)):
             segment = c3_signal[start:end]
@@ -58,21 +66,39 @@ for i in range(n_epochs):
                 scaling="density",
             )
             stage_psds[name].append(psd)
-
-            # Keep the first clean epoch for time-domain plotting
-            if name not in sample_epochs:
+            if name == "Stage 2 (N2)":
+                clean_n2_epochs.append((start, end, segment))
+            elif name not in sample_epochs:
                 sample_epochs[name] = segment
 
+# Pick a clean 10 s N2 epoch containing the highest-amplitude interior YASA spindle (1..9 s)
+yasa_n2 = load_yasa_spindles_csv(edf_name, fs, allowed_stages={"N2"})
+best_n2_seg = clean_n2_epochs[0][2] if clean_n2_epochs else None
+best_n2_sp = None
+best_amp = -1.0
+for s_ep, e_ep, seg in clean_n2_epochs:
+    for sp in yasa_n2:
+        rel_s = (sp["start"] - s_ep) / fs
+        rel_e = (sp["end"] - s_ep) / fs
+        if 1.0 <= rel_s and rel_e <= (epoch_sec - 1.0) and sp["peak_amp"] > best_amp:
+            best_amp = sp["peak_amp"]
+            best_n2_seg = seg
+            best_n2_sp = (rel_s, rel_e, float(sp["freq"]))
+
+if best_n2_seg is not None:
+    ordered_samples = {"Stage 2 (N2)": best_n2_seg}
+    ordered_samples.update(sample_epochs)
+    sample_epochs = ordered_samples
+
 # 4. Plot PSD Comparison
-fig_psd = plt.figure(figsize=(14, 6))
+fig_psd, (ax_log, ax_sig) = plt.subplots(1, 2, figsize=(14, 6))
 
 # Subplot A: Full spectrum on logarithmic scale (0.5 - 25 Hz)
-plt.subplot(1, 2, 1)
 for name, psd_list in stage_psds.items():
     if psd_list:
         mean_psd = np.mean(psd_list, axis=0)
         mask = (frequencies >= 0.5) & (frequencies <= 25)
-        plt.semilogy(
+        ax_log.semilogy(
             frequencies[mask],
             mean_psd[mask],
             label=f"{name} (n={len(psd_list)})",
@@ -80,36 +106,56 @@ for name, psd_list in stage_psds.items():
             linewidth=2,
         )
 
-plt.axvspan(0.5, 4, color="gray", alpha=0.15, label="Delta (0.5–4 Hz)")
-plt.axvspan(11, 16, color="orange", alpha=0.15, label="Sigma (11–16 Hz)")
-plt.title("Full Spectrum Comparison (Log Scale)")
-plt.xlabel("Frequency (Hz)")
-plt.ylabel(r"PSD (Log Scale, $\mu V^2 / Hz$)")
-plt.legend()
-plt.grid(True, which="both", alpha=0.3)
+ax_log.axvspan(0.5, 4, color="gray", alpha=0.15, label="Delta (0.5–4 Hz)")
+ax_log.axvspan(11, 16, color="orange", alpha=0.15, label="Sigma (11–16 Hz)")
+ax_log.set_title("Full Spectrum Comparison (Log Scale)", fontweight="bold")
+ax_log.set_xlabel("Frequency (Hz)")
+ax_log.set_ylabel(r"PSD (Log Scale, $\mu V^2 / Hz$)")
+ax_log.legend()
+ax_log.grid(True, which="both", alpha=0.3)
 
 # Subplot B: Zoomed into Sigma Band (8 - 20 Hz, Linear Scale)
-plt.subplot(1, 2, 2)
 for name, psd_list in stage_psds.items():
     if psd_list:
         mean_psd = np.mean(psd_list, axis=0)
         mask = (frequencies >= 8) & (frequencies <= 20)
-        plt.plot(
-            frequencies[mask],
-            mean_psd[mask],
-            label=name,
-            color=colors[name],
-            linewidth=2,
-        )
+        f_sub = frequencies[mask]
+        p_sub = mean_psd[mask]
+        ax_sig.plot(f_sub, p_sub, label=name, color=colors[name], linewidth=2)
 
-plt.axvspan(11, 16, color="orange", alpha=0.15, label="Sigma Band (11–16 Hz)")
-plt.title("Zoomed Sigma Band (Sleep Spindles)")
-plt.xlabel("Frequency (Hz)")
-plt.ylabel(r"PSD ($\mu V^2 / Hz$)")
-plt.legend()
-plt.grid(True, alpha=0.3)
+        if name == "Stage 2 (N2)":
+            sp_mask = (f_sub >= 11) & (f_sub <= 16)
+            pk_idx = int(np.argmax(p_sub[sp_mask]))
+            peak_freq = float(f_sub[sp_mask][pk_idx])
+            peak_power = float(p_sub[sp_mask][pk_idx])
+            ax_sig.axvline(
+                peak_freq,
+                color=colors[name],
+                linestyle="--",
+                alpha=0.65,
+                linewidth=1.4,
+            )
+            ax_sig.plot(peak_freq, peak_power, "o", color=colors[name], ms=5.5, zorder=5)
+            ax_sig.annotate(
+                f"N2 Peak: {peak_freq:.2f} Hz\n({peak_power:.2f} " + r"$\mu V^2/Hz$)",
+                xy=(peak_freq, peak_power),
+                xytext=(peak_freq + 1.35, peak_power * 1.15),
+                arrowprops=dict(arrowstyle="->", color=colors[name], lw=1.3),
+                fontsize=9.0,
+                fontweight="bold",
+                color=colors[name],
+                bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor=colors[name], alpha=0.92),
+            )
 
-plt.tight_layout()
+ax_sig.axvspan(11, 16, color="orange", alpha=0.15, label="Sigma Band (11–16 Hz)")
+ax_sig.set_title("Zoomed Sigma Band (Sleep Spindles)", fontweight="bold")
+ax_sig.set_xlabel("Frequency (Hz)")
+ax_sig.set_ylabel(r"PSD ($\mu V^2 / Hz$)")
+ax_sig.set_xlim(8, 20)
+ax_sig.legend()
+ax_sig.grid(True, alpha=0.3)
+
+fig_psd.tight_layout()
 psd_out_path = PSD_FIG_DIR / "psd_stage_comparison.png"
 savefig_with_caption(fig_psd, psd_out_path, *PLOT_CAPTIONS["psd_stage_comparison"], dpi=150)
 print(f"Saved {psd_out_path}")
@@ -120,20 +166,33 @@ if sample_epochs:
     fig, axes = plt.subplots(
         len(sample_epochs), 1, figsize=(12, 6), sharex=True, sharey=True
     )
-
     if len(sample_epochs) == 1:
         axes = [axes]
 
     for ax, (name, seg) in zip(axes, sample_epochs.items()):
-        ax.plot(t, seg, color=colors[name], linewidth=0.8)
-        ax.set_title(f"Clean 10s Raw Trace — {name}")
+        ax.plot(t, seg, color=colors[name], linewidth=0.85)
+        if name == "Stage 2 (N2)" and best_n2_sp is not None:
+            sp_s, sp_e, sp_f = best_n2_sp
+            sp_col = FAST_COLOR if sp_f >= REF_CUTOFF_HZ else SLOW_COLOR
+            ax.axvspan(
+                sp_s,
+                sp_e,
+                color=sp_col,
+                alpha=0.22,
+                label=f"YASA Spindle ({sp_e - sp_s:.2f} s, {sp_f:.1f} Hz)",
+            )
+            ax.legend(loc="upper right", fontsize=8.5, framealpha=0.92)
+        ax.set_ylim(-100, 100)
+        ax.set_title(f"Clean 10s Raw Trace — {name}", fontweight="bold")
         ax.set_ylabel(r"Amplitude ($\mu V$)")
         ax.grid(True, alpha=0.3)
 
     axes[-1].set_xlabel("Time (seconds)")
-    plt.tight_layout()
+    fig.tight_layout()
     traces_out_path = PSD_FIG_DIR / "traces_stage_comparison.png"
     savefig_with_caption(fig, traces_out_path, *PLOT_CAPTIONS["traces_stage_comparison"], dpi=150)
     print(f"Saved {traces_out_path}")
 
-plt.show()
+if "--show" in sys.argv:
+    plt.show()
+plt.close("all")

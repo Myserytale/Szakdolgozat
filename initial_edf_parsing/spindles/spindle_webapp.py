@@ -11,7 +11,11 @@ from pathlib import Path
 import sys
 from urllib.parse import parse_qs, urlparse
 
-from spindle_eval import run_full_modular_comparison
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from initial_edf_parsing.spindles.spindle_eval import run_full_modular_comparison
 
 _reports_dir = Path(__file__).resolve().parents[2] / "outputs" / "reports"
 REPORT_PATH = (
@@ -377,6 +381,7 @@ def generate_webapp_files() -> Path:
         edf = report_data["metadata"]["edf_name"] if report_data and "metadata" in report_data else "BB0008_SP2.edf"
         ch = report_data["metadata"]["channel"] if report_data and "metadata" in report_data else "C3"
         report_data = run_full_modular_comparison(edf, ch)
+        report_data.pop("_plot_context", None)
         with open(REPORT_PATH, "w") as f:
             json.dump(report_data, f, indent=2)
 
@@ -398,6 +403,7 @@ class SpindleAppHandler(SimpleHTTPRequestHandler):
             iou = float(qs.get("iou", ["0.2"])[0])
             std = float(qs.get("std", ["1.5"])[0])
             data = run_full_modular_comparison(edf, ch, iou_thresh=iou, std_thresh=std)
+            data.pop("_plot_context", None)
             body = json.dumps(data).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

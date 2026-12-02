@@ -1,0 +1,9 @@
+subject,eeg_feature,ecg_feature,comparison,recordings_with_estimate,median_recording_rho,min_recording_rho,max_recording_rho
+BB0008,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,7,0.14891678782660484,-0.25782185365700516,0.33040155644422714
+BB0008,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,7,-0.08616857708430412,-0.19710468110020368,0.005735783901373967
+BB0008,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,7,0.0023465500772508925,-0.49790590326030276,0.2921733756201516
+BB0008,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,7,0.0278431804141301,-0.2552637499212272,0.1467359139242814
+BB0009,fast_density_per_min,log10_hf_power,Fast spindle density vs. log10 HF-HRV,7,0.13775492067400574,-0.1238300096257928,0.2473634885740325
+BB0009,fast_density_per_min,rmssd_ms,Fast spindle density vs. RMSSD,7,-0.07760774796823881,-0.2944074984641572,0.23407796114529406
+BB0009,slow_density_per_min,log10_hf_power,Slow spindle density vs. log10 HF-HRV,7,0.19026385200537058,0.003414197595665757,0.4305605383846417
+BB0009,slow_density_per_min,rmssd_ms,Slow spindle density vs. RMSSD,7,-0.004731434487743315,-0.47702778772297716,0.12685776733924525

@@ -6,9 +6,8 @@ import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(PROJECT_ROOT / "analysis"))
-sys.path.insert(0, str(PROJECT_ROOT / "initial_edf_parsing" / "core"))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 import matplotlib
 import numpy as np
@@ -19,11 +18,12 @@ from scipy.stats import spearmanr
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-import ecg_analysis_json_splitting as ecg_pipeline
-from plot_caption import n2_window_caption, savefig_with_caption
-from reading_working import (
+import analysis.ecg_analysis_json_splitting as ecg_pipeline
+from initial_edf_parsing.core.plot_caption import n2_window_caption, savefig_with_caption
+from initial_edf_parsing.core.reading_working import (
     DATA_DIR,
     ECG_CHANNEL,
+    contiguous_runs,
     edf_files,
     load_recording,
     read_edf,
@@ -41,15 +41,6 @@ PAIRINGS = (
 )
 
 
-def _true_runs(mask: np.ndarray) -> list[tuple[int, int]]:
-    """Return half-open sample ranges of consecutive true values."""
-    mask = np.asarray(mask, dtype=bool)
-    edges = np.diff(np.concatenate(([False], mask, [False])).astype(np.int8))
-    starts = np.flatnonzero(edges == 1)
-    ends = np.flatnonzero(edges == -1)
-    return [(int(start), int(end)) for start, end in zip(starts, ends)]
-
-
 def _respiration_label(edf_path: Path) -> str:
     """Return a likely respiration channel label, or an empty string if none exists."""
     pattern = re.compile(r"resp|airflow|nasal|thorax|abdomen", re.IGNORECASE)
@@ -57,10 +48,10 @@ def _respiration_label(edf_path: Path) -> str:
         return next((label for label in edf.getSignalLabels() if pattern.search(label)), "")
 
 
-def _load_n2_spindles(stem: str, detector: str) -> pd.DataFrame:
-    path = SPINDLE_DIR / detector / f"{stem}.csv"
+def _load_n2_spindles(stem: str) -> pd.DataFrame:
+    path = SPINDLE_DIR / "yasa" / f"{stem}.csv"
     if not path.is_file():
-        raise FileNotFoundError(f"Missing spindle detections for {stem}: {path}")
+        raise FileNotFoundError(f"Missing YASA spindle detections for {stem}: {path}")
 
     spindles = pd.read_csv(path)
     required = {"start_s", "end_s", "frequency_Hz", "sleep_stage"}
@@ -186,46 +177,6 @@ def _plot_night_correlations(
                 zorder=4,
             )
 
-        # Annotate finite estimates with sample size n, offsetting colliding subjects vertically
-        for rec_num, rec_group in sub.groupby("recording_number"):
-            pts = [
-                (
-                    float(row["spearman_rho"]),
-                    str(row["subject"]),
-                    int(row["n_intervals"]),
-                )
-                for _, row in rec_group.iterrows()
-                if np.isfinite(row["spearman_rho"])
-            ]
-            if not pts:
-                continue
-            pts.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            for rank, (rho_val, subj, n_int) in enumerate(pts):
-                place_above = (rank == 0) if len(pts) > 1 else True
-                if place_above and rho_val > 0.90:
-                    place_above = False
-                elif (not place_above) and rho_val < -0.90:
-                    place_above = True
-                dy = 6 if place_above else -8
-                va = "bottom" if place_above else "top"
-                ax.annotate(
-                    f"n={n_int}",
-                    xy=(float(rec_num), rho_val),
-                    xytext=(0, dy),
-                    textcoords="offset points",
-                    ha="center",
-                    va=va,
-                    fontsize=7.3,
-                    color=SUBJECT_COLORS.get(subj, "#333333"),
-                    bbox=dict(
-                        boxstyle="round,pad=0.12",
-                        facecolor="white",
-                        edgecolor="none",
-                        alpha=0.75,
-                    ),
-                    zorder=5,
-                )
-
         ax.axhline(0, color="#666666", linestyle=":", linewidth=1)
         ax.set_ylim(-1.08, 1.12)
         ax.set_title(label, fontsize=10.5, fontweight="bold")
@@ -238,12 +189,10 @@ def _plot_night_correlations(
     pct = int(round(max_eeg_artifact_frac * 100))
     if window_sec is None:
         title_top = f"Within-Recording Stable N2 Bout Spindle–HRV Associations (≤{pct}% EEG Artifact)"
-        count_word = "segment"
     else:
         title_top = f"Within-Recording {window_sec // 60}-Minute N2 Window Spindle–HRV Associations (≤{pct}% EEG Artifact)"
-        count_word = "window"
     fig.suptitle(
-        f"{title_top}\nDescriptive Spearman ρ (annotated with {count_word} count n per night); no population-level inference",
+        f"{title_top}\nDescriptive Spearman ρ (marker size ∝ interval count n; range in legend); no population-level inference",
         fontweight="bold",
     )
     fig.tight_layout(rect=(0, 0, 1, 0.93))
@@ -254,7 +203,6 @@ def _plot_night_correlations(
 def analyze_recording(
     edf_path: Path,
     window_sec: int | None,
-    detector: str,
     eeg_channel: str,
     max_eeg_artifact_frac: float = 0.20,
 ) -> list[dict]:
@@ -280,7 +228,7 @@ def analyze_recording(
             f"({len(ecg)}, {len(eeg)}, {len(hypnogram)})."
         )
 
-    spindles = _load_n2_spindles(stem, detector)
+    spindles = _load_n2_spindles(stem)
     spindle_mid = spindles["mid_s"].to_numpy(dtype=float)
     spindle_freq = spindles["frequency_Hz"].to_numpy(dtype=float)
     respiration_channel = _respiration_label(edf_path)
@@ -290,7 +238,7 @@ def analyze_recording(
 
     rows = []
     interval_idx = 0
-    for run_start, run_end in _true_runs(base_mask):
+    for run_start, run_end in contiguous_runs(base_mask):
         if window_sec is None:
             bounds = [(run_start, run_end)]
         else:
@@ -349,7 +297,7 @@ def analyze_recording(
                     "usable_segment": int(bool(ecg_usable) and eeg_usable),
                     "frequency_hrv_eligible": frequency_hrv_eligible,
                     "eeg_channel": eeg_channel,
-                    "detector": detector,
+                    "detector": "yasa",
                     "total_spindle_count": n_fast + n_slow,
                     "fast_spindle_count": n_fast,
                     "slow_spindle_count": n_slow,
@@ -394,16 +342,50 @@ def main() -> None:
         default=0.20,
         help="Maximum tolerated EEG artifact fraction per N2 interval (default: 0.20; use 0.0 for strict zero-artifact splitting).",
     )
-    parser.add_argument("--detector", choices=("custom", "bridged", "yasa"), default="yasa")
     parser.add_argument("--eeg-channel", default="C3")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--edf", nargs="*", help="Optional EDF filenames to analyze.")
+    parser.add_argument(
+        "--plot-only",
+        action="store_true",
+        help="Re-render the correlation plot directly from an existing *_by_night.csv report.",
+    )
     args = parser.parse_args()
 
     if args.window_sec is not None and args.window_sec < 300:
         parser.error("--window-sec must be at least 300 for short-term frequency HRV.")
     if not (0.0 <= args.max_eeg_artifact_frac < 1.0):
         parser.error("--max-eeg-artifact-frac must satisfy 0.0 <= frac < 1.0.")
+
+    output_stem = (
+        f"n2_window_coupling_{args.window_sec}s"
+        if args.window_sec is not None
+        else "n2_segment_coupling"
+    )
+    csv_path = PROJECT_ROOT / "outputs" / "ecg_csv" / f"{output_stem}.csv"
+    by_night_path = (
+        PROJECT_ROOT / "outputs" / "reports" / f"{output_stem}_by_night.csv"
+    )
+    by_subject_path = (
+        PROJECT_ROOT / "outputs" / "reports" / f"{output_stem}_by_subject.csv"
+    )
+    plot_path = (
+        PROJECT_ROOT / "outputs" / "figures" / "ecg" / f"{output_stem}.png"
+    )
+
+    if args.plot_only:
+        if not by_night_path.is_file():
+            parser.error(f"Missing report for --plot-only: {by_night_path}")
+        by_night = pd.read_csv(by_night_path)
+        _plot_night_correlations(
+            by_night,
+            plot_path,
+            window_sec=args.window_sec,
+            max_eeg_artifact_frac=args.max_eeg_artifact_frac,
+        )
+        print(f"Plot: {plot_path}")
+        return
+
     if not args.config.is_file():
         parser.error(f"ECG analysis configuration not found: {args.config}")
 
@@ -424,7 +406,6 @@ def main() -> None:
             analyze_recording(
                 edf_path=edf_path,
                 window_sec=args.window_sec,
-                detector=args.detector,
                 eeg_channel=args.eeg_channel,
                 max_eeg_artifact_frac=args.max_eeg_artifact_frac,
             )
@@ -437,21 +418,6 @@ def main() -> None:
         )
 
     intervals = pd.DataFrame(rows)
-    output_stem = (
-        f"n2_window_coupling_{args.window_sec}s"
-        if args.window_sec is not None
-        else "n2_segment_coupling"
-    )
-    csv_path = PROJECT_ROOT / "outputs" / "ecg_csv" / f"{output_stem}.csv"
-    by_night_path = (
-        PROJECT_ROOT / "outputs" / "reports" / f"{output_stem}_by_night.csv"
-    )
-    by_subject_path = (
-        PROJECT_ROOT / "outputs" / "reports" / f"{output_stem}_by_subject.csv"
-    )
-    plot_path = (
-        PROJECT_ROOT / "outputs" / "figures" / "ecg" / f"{output_stem}.png"
-    )
 
     by_night, by_subject = _summarize_by_night(
         intervals, [edf_path.stem for edf_path in selected_edfs]
