@@ -37,9 +37,10 @@ Place raw `.edf` recordings and `hypart/` annotations under `Guildford/` (git-ig
 python -m venv .venv && source .venv/bin/activate
 pip install numpy scipy pandas pyedflib yasa neurokit2 matplotlib
 
-# Export YASA (11–16 Hz) spindle CSVs and YASA (0.3–1.5 Hz) slow-wave CSVs
+# Export YASA (11–16 Hz) spindle CSVs, YASA (0.3–1.5 Hz) slow-wave CSVs, and P-QRS-T ECG beat CSVs
 python initial_edf_parsing/spindles/export_spindles_csv.py
 python initial_edf_parsing/psd/export_slow_waves_csv.py
+python -m initial_edf_parsing.ecg.export_ecg_beats_csv
 
 # Export frontal, central, and parietal spindle rasters for all EDFs
 python -m initial_edf_parsing.spindles.export_spindle_beatmaps

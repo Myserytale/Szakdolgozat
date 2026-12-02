@@ -1,8 +1,9 @@
 from datetime import datetime
 from pathlib import Path
+import warnings
+import neurokit2 as nk
 import numpy as np
 import pyedflib
-from scipy.signal import butter, find_peaks, sosfiltfilt
 
 # Base directories (resolves relative to Szakdolg root or default path)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -240,9 +241,13 @@ def load_multichannel_recording(
 
 
 def detect_ecg_rpeaks(
-    ecg_raw: np.ndarray, fs: int
+    ecg_raw: np.ndarray,
+    fs: int,
+    clean_method: str = "neurokit",
+    peaks_method: str = "neurokit",
+    correct_artifacts: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Cleans an ECG trace and detects R-peaks using bandpass filtering and peak snapping.
+    """Cleans an ECG trace and detects R-peaks using NeuroKit2.
 
     Parameters
     ----------
@@ -250,49 +255,66 @@ def detect_ecg_rpeaks(
         Raw 1D ECG signal array (mV).
     fs : int
         Sampling rate in Hz.
+    clean_method : str, optional
+        Cleaning method passed to `nk.ecg_clean`. Defaults to "neurokit".
+    peaks_method : str, optional
+        Peak detection method passed to `nk.ecg_peaks`. Defaults to "neurokit".
+    correct_artifacts : bool, optional
+        Whether to apply NeuroKit2 artifact correction in `nk.ecg_peaks`.
+        Defaults to False.
 
     Returns
     -------
     ecg_clean : np.ndarray
-        0.5-40 Hz zero-phase bandpass-filtered ECG signal (mV).
+        Cleaned ECG signal in original polarity (mV).
     rpeaks : np.ndarray
         Sorted unique integer sample indices of detected R-peaks.
     polarity : float
         Detected dominant QRS polarity (+1.0 or -1.0).
     """
     ecg_arr = np.asarray(ecg_raw, dtype=np.float64)
-    sos_clean = butter(3, (0.5, 40.0), btype="bandpass", fs=fs, output="sos")
-    ecg_clean = sosfiltfilt(sos_clean, ecg_arr)
+    if ecg_arr.size == 0:
+        return ecg_arr, np.array([], dtype=int), 1.0
 
-    sos_qrs = butter(3, (5.0, 25.0), btype="bandpass", fs=fs, output="sos")
-    qrs = sosfiltfilt(sos_qrs, ecg_arr)
+    ecg_clean = np.asarray(
+        nk.ecg_clean(ecg_arr, sampling_rate=fs, method=clean_method),
+        dtype=np.float64,
+    )
 
-    polarity = 1.0 if np.percentile(qrs, 99.0) >= np.percentile(-qrs, 99.0) else -1.0
-    oriented_qrs = polarity * qrs
-    prominence = float(np.percentile(oriented_qrs, 99.0) * 0.45)
+    # Detect lead polarity with NeuroKit2 on a representative subset (<= 3 min)
+    # because nk.ecg_invert's rolling window scales super-linearly on full-night traces.
+    win_len = int(60 * fs)
+    if ecg_clean.size > 3 * win_len:
+        centers = (ecg_clean.size // 4, ecg_clean.size // 2, (3 * ecg_clean.size) // 4)
+        half = win_len // 2
+        polarity_probe = np.concatenate(
+            [ecg_clean[c - half : c + half] for c in centers]
+        )
+    else:
+        polarity_probe = ecg_clean
 
-    if prominence <= 0.0:
-        return ecg_clean, np.array([], dtype=int), polarity
+    _, is_inverted = nk.ecg_invert(polarity_probe, sampling_rate=fs)
+    polarity = -1.0 if is_inverted else 1.0
+    ecg_oriented = ecg_clean * polarity
 
-    peaks, _ = find_peaks(oriented_qrs, distance=int(0.35 * fs), prominence=prominence)
-    if len(peaks) == 0:
-        return ecg_clean, np.array([], dtype=int), polarity
-
-    # Snap candidate peaks to the true R-wave apex on the 0.5-40 Hz cleaned waveform
-    half_win = int(0.04 * fs)
-    oriented_clean = polarity * ecg_clean
-    n_samples = len(ecg_clean)
-    snapped = np.empty_like(peaks)
-    for i, peak in enumerate(peaks):
-        s = max(0, int(peak) - half_win)
-        e = min(n_samples, int(peak) + half_win + 1)
-        snapped[i] = s + int(np.argmax(oriented_clean[s:e]))
-
-    rpeaks = np.unique(snapped).astype(int)
+    _, info = nk.ecg_peaks(
+        ecg_oriented,
+        sampling_rate=fs,
+        method=peaks_method,
+        correct_artifacts=correct_artifacts,
+    )
+    rpeaks_raw = np.asarray(info.get("ECG_R_Peaks", []), dtype=int)
+    rpeaks = np.unique(rpeaks_raw).astype(int)
     return ecg_clean, rpeaks, polarity
 
 
-def load_ecg(edf_name: str, channel: str = ECG_CHANNEL) -> dict:
+def load_ecg(
+    edf_name: str,
+    channel: str = ECG_CHANNEL,
+    clean_method: str = "neurokit",
+    peaks_method: str = "neurokit",
+    correct_artifacts: bool = False,
+) -> dict:
     """Loads the ECG channel from an EDF recording and extracts cleaned signal and R-peaks.
 
     Parameters
@@ -301,12 +323,18 @@ def load_ecg(edf_name: str, channel: str = ECG_CHANNEL) -> dict:
         File name inside DATA_DIR, e.g. "BB0008_SP3.edf".
     channel : str, optional
         ECG channel label in the EDF file. Defaults to `ECG_CHANNEL` ("ECG1 ECG2").
+    clean_method : str, optional
+        Cleaning method passed to `detect_ecg_rpeaks`. Defaults to "neurokit".
+    peaks_method : str, optional
+        Peak detection method passed to `detect_ecg_rpeaks`. Defaults to "neurokit".
+    correct_artifacts : bool, optional
+        Whether to apply NeuroKit2 artifact correction. Defaults to False.
 
     Returns
     -------
     dict with keys:
         - 'ecg_raw': 1D numpy array (mV)
-        - 'ecg_clean': 1D numpy array (0.5-40 Hz filtered, mV)
+        - 'ecg_clean': 1D numpy array (NeuroKit2 cleaned, mV)
         - 'fs': int sampling rate in Hz
         - 'rpeaks': 1D integer numpy array of R-peak sample indices
         - 'polarity': float (+1.0 or -1.0)
@@ -317,7 +345,13 @@ def load_ecg(edf_name: str, channel: str = ECG_CHANNEL) -> dict:
     ecg_raw = np.asarray(edf_data["signals"][channel], dtype=np.float64)
     fs = int(edf_data["sample_rates"][0])
 
-    ecg_clean, rpeaks, polarity = detect_ecg_rpeaks(ecg_raw, fs)
+    ecg_clean, rpeaks, polarity = detect_ecg_rpeaks(
+        ecg_raw,
+        fs,
+        clean_method=clean_method,
+        peaks_method=peaks_method,
+        correct_artifacts=correct_artifacts,
+    )
     p998 = float(np.percentile(np.abs(ecg_clean), 99.8)) if len(ecg_clean) > 0 else 0.5
     y_lim_mv = float(np.clip(np.ceil(p998 * 1.35 * 20.0) / 20.0, 0.20, 2.0))
 
@@ -334,7 +368,7 @@ def load_ecg(edf_name: str, channel: str = ECG_CHANNEL) -> dict:
 def compute_epoch_ecg_stats(
     rpeaks: np.ndarray, start: int, end: int, fs: int
 ) -> dict:
-    """Computes beat count, heart rate, and basic RR statistics for a sample interval.
+    """Computes beat count, heart rate, and time-domain HRV stats via NeuroKit2 (`hrv_time`).
 
     Parameters
     ----------
@@ -349,7 +383,7 @@ def compute_epoch_ecg_stats(
 
     Returns
     -------
-    dict with keys 'rpeaks', 'n_beats', 'hr_bpm', 'mean_rr_ms', 'sdnn_ms'.
+    dict with keys 'rpeaks', 'n_beats', 'hr_bpm', 'mean_rr_ms', 'sdnn_ms', 'rmssd_ms'.
     """
     ep_peaks = rpeaks[(rpeaks >= start) & (rpeaks < end)]
     n_beats = int(len(ep_peaks))
@@ -360,28 +394,33 @@ def compute_epoch_ecg_stats(
             "hr_bpm": float("nan"),
             "mean_rr_ms": float("nan"),
             "sdnn_ms": float("nan"),
+            "rmssd_ms": float("nan"),
         }
 
-    rr_ms = np.diff(ep_peaks) / float(fs) * 1000.0
-    valid_rr = rr_ms[(rr_ms >= 300.0) & (rr_ms <= 2000.0)]
-    if len(valid_rr) == 0:
-        return {
-            "rpeaks": ep_peaks,
-            "n_beats": n_beats,
-            "hr_bpm": float("nan"),
-            "mean_rr_ms": float("nan"),
-            "sdnn_ms": float("nan"),
-        }
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        hrv_df = nk.hrv_time(ep_peaks, sampling_rate=fs)
+        rate = np.asarray(
+            nk.ecg_rate(ep_peaks, sampling_rate=fs, interpolation_method="linear"),
+            dtype=np.float64,
+        )
 
-    hr_bpm = float(np.mean(60000.0 / valid_rr))
-    mean_rr_ms = float(np.mean(valid_rr))
-    sdnn_ms = float(np.std(valid_rr, ddof=1)) if len(valid_rr) >= 2 else float("nan")
+    mean_rr_ms = float(hrv_df["HRV_MeanNN"].iloc[0]) if "HRV_MeanNN" in hrv_df else float("nan")
+    sdnn_ms = float(hrv_df["HRV_SDNN"].iloc[0]) if "HRV_SDNN" in hrv_df else float("nan")
+    rmssd_ms = float(hrv_df["HRV_RMSSD"].iloc[0]) if "HRV_RMSSD" in hrv_df else float("nan")
+    if np.any(np.isfinite(rate)):
+        hr_bpm = float(np.nanmean(rate))
+    elif np.isfinite(mean_rr_ms) and mean_rr_ms > 0:
+        hr_bpm = float(60000.0 / mean_rr_ms)
+    else:
+        hr_bpm = float("nan")
     return {
         "rpeaks": ep_peaks,
         "n_beats": n_beats,
         "hr_bpm": hr_bpm,
         "mean_rr_ms": mean_rr_ms,
         "sdnn_ms": sdnn_ms,
+        "rmssd_ms": rmssd_ms,
     }
 
 

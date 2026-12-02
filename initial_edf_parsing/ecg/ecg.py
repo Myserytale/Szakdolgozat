@@ -1,7 +1,10 @@
-"""Core ECG tachogram, HRV-segment alignment, and fast/slow spindle coupling."""
+"""ECG tachogram, HRV-segment alignment, EDR, and spindle/slow-wave coupling."""
 
 from pathlib import Path
 import sys
+import warnings
+
+import neurokit2 as nk
 import numpy as np
 import pandas as pd
 from scipy import stats
@@ -19,26 +22,70 @@ from initial_edf_parsing.core.reading_working import (
     HYPART_DIR,
     STAGE_SHORT,
     contiguous_runs,
-    edf_files,
     load_bed_wake_windows,
-    load_ecg,
     load_hypart,
     load_recording,
 )
-from initial_edf_parsing.core.spindle_beatmap import FAST_COLOR, REF_CUTOFF_HZ, SLOW_COLOR
+from initial_edf_parsing.core.spindle_beatmap import (
+    FAST_COLOR,
+    REF_CUTOFF_HZ,
+    SLOW_COLOR,
+)
 
-STAGE_MAP = STAGE_SHORT
-ECG_HYP_CSV = PROJECT_ROOT / "outputs" / "ecg_csv" / "ecg_analysis_hypno_only_0b_kubios_like.csv"
-ECG_HYP_34_CSV = PROJECT_ROOT / "outputs" / "ecg_csv" / "ecg_analysis_hypno_only_0b_kubios_like_34.csv"
+# ---------------------------------------------------------------------------
+# Paths & constants
+# ---------------------------------------------------------------------------
+ECG_BEATS_CSV_DIR = PROJECT_ROOT / "outputs" / "ecg_beats_csv"
+ECG_HYP_CSV = (
+    PROJECT_ROOT / "outputs" / "ecg_csv" / "ecg_analysis_hypno_only_0b_kubios_like.csv"
+)
+ECG_HYP_34_CSV = (
+    PROJECT_ROOT
+    / "outputs"
+    / "ecg_csv"
+    / "ecg_analysis_hypno_only_0b_kubios_like_34.csv"
+)
 SLOW_WAVES_CSV_DIR = PROJECT_ROOT / "outputs" / "slow_waves_csv"
 SPINDLES_CSV_DIR = PROJECT_ROOT / "outputs" / "spindles_csv"
+OUT_FIG_DIR = ECG_FIG_DIR
+
+STAGE_MAP = STAGE_SHORT
 AASM_STAGE_MAP = {5: "W", 1: "N1", 0: "REM", 2: "N2", 3: "SWS"}
 AASM_STAGE_ORDER = ("W", "N1", "REM", "N2", "SWS")
-NORM_METRICS = ("mean_hr_bpm", "sdnn_ms", "rmssd_ms", "poincare_sd2", "sd1_sd2", "log10_lf_hf", "sample_entropy")
-OUT_FIG_DIR = ECG_FIG_DIR
+NORM_METRICS = (
+    "mean_hr_bpm",
+    "sdnn_ms",
+    "rmssd_ms",
+    "poincare_sd2",
+    "sd1_sd2",
+    "log10_lf_hf",
+    "sample_entropy",
+)
 SUBJECT_COLORS = {"BB0008": "#1f77b4", "BB0009": "#d62728"}
 FAST_CUTOFF_HZ = REF_CUTOFF_HZ
 BAND_COLORS = {"fast": FAST_COLOR, "slow": SLOW_COLOR}
+
+
+# ---------------------------------------------------------------------------
+# CSV loaders
+# ---------------------------------------------------------------------------
+def discover_ecg_beat_stems(beats_dir: Path = ECG_BEATS_CSV_DIR) -> list[str]:
+    """Returns sorted recording stems available in `outputs/ecg_beats_csv/`."""
+    return sorted(p.stem for p in beats_dir.glob("*.csv"))
+
+
+def load_ecg_beats_df(
+    stem: str,
+    usecols: list[str] | tuple[str, ...] | None = None,
+    beats_dir: Path = ECG_BEATS_CSV_DIR,
+) -> pd.DataFrame:
+    """Loads per-beat delineated ECG features for `stem` from `outputs/ecg_beats_csv/`."""
+    csv_path = beats_dir / f"{stem}.csv"
+    if not csv_path.exists():
+        raise FileNotFoundError(
+            f"Beat CSV not found: {csv_path}. Run export_ecg_beats_csv.py first."
+        )
+    return pd.read_csv(csv_path, usecols=list(usecols) if usecols is not None else None)
 
 
 def load_hypnogram_from_ecg_csv(ecg_df: pd.DataFrame, stem: str) -> np.ndarray:
@@ -48,57 +95,38 @@ def load_hypnogram_from_ecg_csv(ecg_df: pd.DataFrame, stem: str) -> np.ndarray:
     if sub.empty:
         raise ValueError(f"No hypnogram rows for {stem} in {ECG_HYP_CSV}")
     return np.repeat(
-        sub["hypno"].to_numpy(dtype=np.int16), sub["length"].to_numpy(dtype=int)
+        sub["hypno"].to_numpy(dtype=np.int16),
+        sub["length"].to_numpy(dtype=int),
     )
+
+
+def _filter_events_to_window(
+    df: pd.DataFrame, start_col: str, end_col: str, off_s: float, on_s: float
+) -> pd.DataFrame:
+    """Filters event DataFrame to [off_s, on_s] and adds relative midpoint columns."""
+    if df.empty:
+        out = df.copy()
+        out["mid_rel_s"] = np.array([], dtype=float)
+        out["t_hour"] = np.array([], dtype=float)
+        return out
+    mid_raw = 0.5 * (df[start_col].to_numpy(float) + df[end_col].to_numpy(float))
+    mask = (mid_raw >= off_s) & (mid_raw <= on_s)
+    sub = df.loc[mask].copy()
+    sub["mid_rel_s"] = mid_raw[mask] - off_s
+    sub["t_hour"] = sub["mid_rel_s"] / 3600.0
+    return sub
 
 
 def load_spindle_df(csv_path: Path, off_s: float, on_s: float) -> pd.DataFrame:
     """Loads a spindle CSV and filters events to the [off_s, on_s] sleep window."""
-    df = pd.read_csv(csv_path)
-    mid_raw = 0.5 * (df["start_s"].to_numpy(float) + df["end_s"].to_numpy(float))
-    mask = (mid_raw >= off_s) & (mid_raw <= on_s)
-    sub = df.loc[mask].copy()
-    sub["mid_rel_s"] = mid_raw[mask] - off_s
-    sub["t_hour"] = sub["mid_rel_s"] / 3600.0
-    return sub
+    return _filter_events_to_window(
+        pd.read_csv(csv_path), "start_s", "end_s", off_s, on_s
+    )
 
 
 def load_slow_wave_df(csv_path: Path, off_s: float, on_s: float) -> pd.DataFrame:
     """Loads a YASA slow-wave event CSV and filters events to the [off_s, on_s] sleep window."""
-    df = pd.read_csv(csv_path)
-    if df.empty:
-        df["mid_rel_s"] = np.array([], dtype=float)
-        df["t_hour"] = np.array([], dtype=float)
-        return df
-    mid_raw = 0.5 * (df["Start"].to_numpy(float) + df["End"].to_numpy(float))
-    mask = (mid_raw >= off_s) & (mid_raw <= on_s)
-    sub = df.loc[mask].copy()
-    sub["mid_rel_s"] = mid_raw[mask] - off_s
-    sub["t_hour"] = sub["mid_rel_s"] / 3600.0
-    return sub
-
-
-def safe_zscore(s: pd.Series) -> pd.Series:
-    """Returns sample z-scores, or NaN when fewer than 2 finite values or zero variance."""
-    valid = s.dropna()
-    sd = float(valid.std(ddof=1)) if len(valid) >= 2 else np.nan
-    return (s - float(valid.mean())) / sd if np.isfinite(sd) and sd > 0 else pd.Series(np.nan, index=s.index)
-
-
-def weighted_zscore(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
-    """Returns duration-weighted z-scores over finite positive-weight entries."""
-    vals = np.asarray(values, dtype=np.float64)
-    w = np.asarray(weights, dtype=np.float64)
-    out = np.full(len(vals), np.nan, dtype=np.float64)
-    mask = np.isfinite(vals) & np.isfinite(w) & (w > 0)
-    if np.sum(mask) < 2:
-        return out
-    mu = float(np.average(vals[mask], weights=w[mask]))
-    var = float(np.average((vals[mask] - mu) ** 2, weights=w[mask]))
-    sd = float(np.sqrt(var))
-    if np.isfinite(sd) and sd > 0:
-        out[mask] = (vals[mask] - mu) / sd
-    return out
+    return _filter_events_to_window(pd.read_csv(csv_path), "Start", "End", off_s, on_s)
 
 
 def load_per_night_hypno_ecg(
@@ -114,9 +142,15 @@ def load_per_night_hypno_ecg(
     if filter_twave_double_count:
         df = df[~df["is_twave_suspect"]].copy()
 
-    df["sd1_sd2"] = np.where(df["poincare_sd2"] > 0, df["poincare_sd1"] / df["poincare_sd2"], np.nan)
-    df["log10_lf_hf"] = np.where(df["lf_hf_ratio"] > 0, np.log10(df["lf_hf_ratio"].to_numpy(float)), np.nan)
-    df["log10_hf_power"] = np.where(df["hf_power"] > 0, np.log10(df["hf_power"].to_numpy(float)), np.nan)
+    df["sd1_sd2"] = np.where(
+        df["poincare_sd2"] > 0, df["poincare_sd1"] / df["poincare_sd2"], np.nan
+    )
+    df["log10_lf_hf"] = np.where(
+        df["lf_hf_ratio"] > 0, np.log10(df["lf_hf_ratio"].to_numpy(float)), np.nan
+    )
+    df["log10_hf_power"] = np.where(
+        df["hf_power"] > 0, np.log10(df["hf_power"].to_numpy(float)), np.nan
+    )
     df["stage_label"] = df["hypno"].map(AASM_STAGE_MAP)
     df["nrem_depth"] = df["hypno"].map({5: 0, 1: 1, 2: 2, 3: 3})
     df = df.reset_index(drop=True)
@@ -149,7 +183,9 @@ def load_per_night_hypno_ecg(
             v_n2, w_n2 = col_arr[n2_idx], lengths[n2_idx]
             m = np.isfinite(v_n2) & np.isfinite(w_n2) & (w_n2 > 0)
             if np.any(m):
-                ref_vals[night_groups[night_key]] = float(np.average(v_n2[m], weights=w_n2[m]))
+                ref_vals[night_groups[night_key]] = float(
+                    np.average(v_n2[m], weights=w_n2[m])
+                )
         df[out_col] = ref_vals
 
     df["delta_hr_from_n2_bpm"] = df["mean_hr_bpm"] - df["night_n2_hr_bpm"]
@@ -159,85 +195,44 @@ def load_per_night_hypno_ecg(
         100.0 * (df["sd1_sd2"] - df["night_n2_sd1_sd2"]) / df["night_n2_sd1_sd2"],
         np.nan,
     )
-
     return df
 
 
-def extract_clean_tachogram(
-    rpeaks: np.ndarray, fs: float, n_samples: int, fs_grid: float = 4.0,
-    rr_bounds: tuple[float, float] = (300.0, 2000.0), rel_dev_max: float = 0.30, max_gap_s: float = 5.0,
-) -> dict:
-    """Cleans R-R intervals and linearly interpolates instantaneous HR onto a uniform grid."""
-    rpeaks = np.asarray(rpeaks, dtype=np.int64).ravel()
-    n_grid = int(np.floor(n_samples / float(fs) * float(fs_grid)))
-    t_grid = np.arange(n_grid, dtype=np.float64) / float(fs_grid)
-    nan_grid = np.full(n_grid, np.nan, dtype=np.float64)
-    empty = {"t_grid": t_grid, "ihr_bpm": nan_grid, "rr_ms": nan_grid.copy(),
-             "valid_grid_mask": np.zeros(n_grid, dtype=bool), "good_fraction": 0.0}
-    if len(rpeaks) < 3 or n_grid == 0:
-        return empty
-
-    rr_ms, t_beats = np.diff(rpeaks) / float(fs) * 1000.0, rpeaks[1:] / float(fs)
-    plausible = np.isfinite(rr_ms) & (rr_ms >= rr_bounds[0]) & (rr_ms <= rr_bounds[1])
-    if not np.any(plausible):
-        return empty
-
-    rr_plaus = np.where(plausible, rr_ms, np.nan)
-    med = pd.Series(rr_plaus).rolling(15, center=True, min_periods=3).median().to_numpy(float)
-    med = np.where(np.isfinite(med), med, float(np.nanmedian(rr_plaus)))
-    good = plausible & np.isfinite(med) & (med > 0) & (np.abs(rr_ms - med) / med < rel_dev_max)
-    t_good, rr_good = t_beats[good], rr_ms[good]
-    if len(t_good) < 2:
-        return empty
-
-    ihr_grid = interp1d(t_good, 60000.0 / rr_good, kind="linear", bounds_error=False, fill_value=np.nan)(t_grid)
-    rr_grid = interp1d(t_good, rr_good, kind="linear", bounds_error=False, fill_value=np.nan)(t_grid)
-    mask = (t_grid >= t_good[0]) & (t_grid <= t_good[-1])
-    for idx in np.where(np.diff(t_good) > max_gap_s)[0]:
-        mask &= ~((t_grid > t_good[idx]) & (t_grid < t_good[idx + 1]))
-    ihr_grid[~mask], rr_grid[~mask] = np.nan, np.nan
-    return {"t_grid": t_grid, "ihr_bpm": ihr_grid, "rr_ms": rr_grid,
-            "valid_grid_mask": mask, "good_fraction": float(np.mean(good))}
+# ---------------------------------------------------------------------------
+# Normalization & signal utilities
+# ---------------------------------------------------------------------------
+def safe_zscore(s: pd.Series) -> pd.Series:
+    """Returns sample z-scores, or NaN when fewer than 2 finite values or zero variance."""
+    valid = s.dropna()
+    sd = float(valid.std(ddof=1)) if len(valid) >= 2 else np.nan
+    if np.isfinite(sd) and sd > 0:
+        return (s - float(valid.mean())) / sd
+    return pd.Series(np.nan, index=s.index)
 
 
-def align_ecg_segments_with_spindles(
-    subjects: tuple[str, ...] = ("BB0008", "BB0009"), ecg_csv_path: Path = ECG_HYP_CSV,
-) -> pd.DataFrame:
-    """Aligns usable NeuroKit2 HRV segments with YASA total, slow (<13 Hz), and fast (>=13 Hz) spindles."""
-    df = pd.read_csv(ecg_csv_path)
-    df = df[df["subject"].isin(subjects) & (df["usable_segment"] == 1)].copy().replace([np.inf, -np.inf], np.nan)
-    windows = load_bed_wake_windows(BED_WAKE_CSV)
-    df["seg_start_rel_s"] = df["period"].astype(float) * 1200.0 + df["start"].astype(float)
-    df["seg_end_rel_s"] = df["seg_start_rel_s"] + df["length"].astype(float)
-    df["stage_label"] = df["hypno"].map(STAGE_MAP).fillna("Unknown")
+def weighted_zscore(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Returns duration-weighted z-scores over finite positive-weight entries."""
+    vals = np.asarray(values, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    out = np.full(len(vals), np.nan, dtype=np.float64)
+    mask = np.isfinite(vals) & np.isfinite(w) & (w > 0)
+    if np.sum(mask) < 2:
+        return out
+    mu = float(np.average(vals[mask], weights=w[mask]))
+    sd = float(np.sqrt(np.average((vals[mask] - mu) ** 2, weights=w[mask])))
+    if np.isfinite(sd) and sd > 0:
+        out[mask] = (vals[mask] - mu) / sd
+    return out
 
-    for col in ("spindle_count", "slow_count", "fast_count"):
-        df[col] = 0
-    for col in ("spindle_density", "slow_density", "fast_density", "spindle_amp_uV", "spindle_freq_Hz"):
-        df[col] = np.nan
 
-    for (subj, sp), g in df.groupby(["subject", "sp"]):
-        stem = f"{subj}_SP{int(sp)}"
-        off_s, on_s = windows[stem]
-        sp_df = load_spindle_df(SPINDLES_CSV_DIR / "yasa" / f"{stem}.csv", off_s, on_s)
-        mid = sp_df["mid_rel_s"].to_numpy(float) if not sp_df.empty else np.array([], float)
-        freqs = sp_df["frequency_Hz"].to_numpy(float) if not sp_df.empty else np.array([], float)
-        for idx, row in g.iterrows():
-            m = (mid >= row["seg_start_rel_s"]) & (mid < row["seg_end_rel_s"])
-            n_sp, n_sl = int(np.sum(m)), int(np.sum(m & (freqs < FAST_CUTOFF_HZ)))
-            n_fa, dur_min = int(np.sum(m & (freqs >= FAST_CUTOFF_HZ))), float(row["length"]) / 60.0
-            df.loc[idx, ["spindle_count", "slow_count", "fast_count"]] = [n_sp, n_sl, n_fa]
-            if dur_min > 0:
-                df.loc[idx, ["spindle_density", "slow_density", "fast_density"]] = [n_sp / dur_min, n_sl / dur_min, n_fa / dur_min]
-            if n_sp > 0:
-                df.loc[idx, ["spindle_amp_uV", "spindle_freq_Hz"]] = [
-                    float(sp_df.loc[m, "amplitude_uV"].mean()), float(freqs[m].mean())]
-
-    df["log10_hf_power"] = np.where(df["hf_power"] > 0, np.log10(df["hf_power"].to_numpy(float)), np.nan)
-    for col in ("spindle_density", "slow_density", "fast_density", "mean_hr_bpm", "rmssd_ms", "hf_power", "lf_hf_ratio"):
-        df[f"z_{col}"] = df.groupby(["subject", "hypno"])[col].transform(safe_zscore)
-        df[f"z_night_{col}"] = df.groupby(["subject", "sp"])[col].transform(safe_zscore)
-    return df.reset_index(drop=True)
+def _valid_span_mask(
+    t_grid: np.ndarray, t_events: np.ndarray, max_gap_s: float
+) -> np.ndarray:
+    """True inside [t_events[0], t_events[-1]] except across gaps exceeding `max_gap_s`."""
+    mask = (t_grid >= t_events[0]) & (t_grid <= t_events[-1])
+    for idx in np.where(np.diff(t_events) > max_gap_s)[0]:
+        mask &= ~((t_grid > t_events[idx]) & (t_grid < t_events[idx + 1]))
+    return mask
 
 
 def masked_xcorr_lags(
@@ -274,16 +269,353 @@ def smooth_derivative(sig: np.ndarray, sigma_s: float) -> np.ndarray:
     filled = np.interp(idx, idx[valid], sig[valid])
     deriv = gaussian_filter1d(filled, sigma=sigma_s, order=1, mode="nearest")
     if not np.all(valid):
-        gap_dist = gaussian_filter1d((~valid).astype(np.float64), sigma=sigma_s, mode="nearest")
+        gap_dist = gaussian_filter1d(
+            (~valid).astype(np.float64), sigma=sigma_s, mode="nearest"
+        )
         deriv[gap_dist > 0.05] = np.nan
     return deriv
+
+
+def _bandpass_sigma_envelope(
+    sig_eeg: np.ndarray, fs: float, band: tuple[float, float], step: int, n_out: int
+) -> np.ndarray:
+    """Computes a 4 s smoothed Hilbert power envelope for `band`, downsampled by `step`."""
+    sos = butter(4, band, btype="bandpass", fs=fs, output="sos")
+    power = np.abs(hilbert(sosfiltfilt(sos, sig_eeg))) ** 2
+    roll_win = int(round(4.0 * fs))
+    min_p = max(1, int(round(fs)))
+    env = (
+        pd.Series(power)
+        .rolling(roll_win, center=True, min_periods=min_p)
+        .mean()
+        .to_numpy(float)
+    )
+    return env[::step][:n_out]
+
+
+def _rayleigh_stats(phases: np.ndarray) -> dict:
+    """Computes circular mean angle, PLV, Rayleigh Z, and p-value."""
+    ph = np.asarray(phases, dtype=np.float64)
+    ph = ph[np.isfinite(ph)]
+    n = len(ph)
+    if n == 0:
+        return {"n": 0, "plv": np.nan, "z": np.nan, "p": np.nan, "pref_deg": np.nan}
+    z_vec = np.mean(np.exp(1j * ph))
+    plv = float(np.abs(z_vec))
+    z_stat = float(n * (plv**2))
+    return {
+        "n": int(n),
+        "plv": plv,
+        "z": z_stat,
+        "p": float(np.exp(-z_stat)),
+        "pref_deg": float(np.degrees(np.angle(z_vec))),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tachogram & EDR (CSV-first, NeuroKit2-backed)
+# ---------------------------------------------------------------------------
+def _tachogram_from_peak_times(
+    t_peaks_s: np.ndarray,
+    duration_s: float,
+    fs_grid: float = 4.0,
+    rr_bounds: tuple[float, float] = (300.0, 2000.0),
+    max_gap_s: float = 5.0,
+    fixpeaks_method: str = "Kubios",
+    interpolation_method: str = "linear",
+    internal_fs: float = 256.0,
+) -> dict:
+    """Cleans R-peak timestamps via NeuroKit2 (`signal_fixpeaks`) and interpolates HR/RR onto a uniform grid."""
+    t_raw = np.asarray(t_peaks_s, dtype=np.float64).ravel()
+    t_raw = t_raw[np.isfinite(t_raw)]
+    n_grid = int(np.floor(float(duration_s) * float(fs_grid)))
+    t_grid = np.arange(n_grid, dtype=np.float64) / float(fs_grid)
+    nan_grid = np.full(n_grid, np.nan, dtype=np.float64)
+    empty = {
+        "t_grid": t_grid,
+        "ihr_bpm": nan_grid,
+        "rr_ms": nan_grid.copy(),
+        "valid_grid_mask": np.zeros(n_grid, dtype=bool),
+        "good_fraction": 0.0,
+    }
+    if len(t_raw) < 3 or n_grid == 0:
+        return empty
+
+    peaks_samples = np.rint(t_raw * float(internal_fs)).astype(np.int64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        artifacts, peaks_fixed = nk.signal_fixpeaks(
+            peaks_samples,
+            sampling_rate=float(internal_fs),
+            iterative=True,
+            method=fixpeaks_method,
+        )
+    peaks_fixed = np.asarray(peaks_fixed, dtype=np.int64).ravel()
+    if len(peaks_fixed) < 2:
+        return empty
+
+    n_artifacts = (
+        sum(
+            len(artifacts.get(k, ()))
+            for k in ("ectopic", "missed", "extra", "longshort")
+        )
+        if isinstance(artifacts, dict)
+        else 0
+    )
+    good_fraction = float(np.clip(1.0 - n_artifacts / max(len(t_raw), 1), 0.0, 1.0))
+
+    peaks_grid = peaks_fixed.astype(np.float64) * (float(fs_grid) / float(internal_fs))
+    peaks_grid = peaks_grid[(peaks_grid >= 0.0) & (peaks_grid < float(n_grid))]
+    if len(peaks_grid) < 2:
+        return empty
+    ihr_grid = np.asarray(
+        nk.ecg_rate(
+            peaks_grid,
+            sampling_rate=float(fs_grid),
+            desired_length=n_grid,
+            interpolation_method=interpolation_method,
+        ),
+        dtype=np.float64,
+    )
+    rr_grid = (
+        np.asarray(
+            nk.signal_period(
+                peaks_grid,
+                sampling_rate=float(fs_grid),
+                desired_length=n_grid,
+                interpolation_method=interpolation_method,
+            ),
+            dtype=np.float64,
+        )
+        * 1000.0
+    )
+
+    mask = _valid_span_mask(t_grid, t_raw, max_gap_s)
+    mask &= np.isfinite(rr_grid) & (rr_grid >= rr_bounds[0]) & (rr_grid <= rr_bounds[1])
+    ihr_grid[~mask], rr_grid[~mask] = np.nan, np.nan
+    return {
+        "t_grid": t_grid,
+        "ihr_bpm": ihr_grid,
+        "rr_ms": rr_grid,
+        "valid_grid_mask": mask,
+        "good_fraction": good_fraction,
+    }
+
+
+def extract_tachogram_from_beats(
+    beats_df: pd.DataFrame,
+    duration_s: float | None = None,
+    fs_grid: float = 4.0,
+    rr_bounds: tuple[float, float] = (300.0, 2000.0),
+    max_gap_s: float = 5.0,
+    fixpeaks_method: str = "Kubios",
+    interpolation_method: str = "linear",
+) -> dict:
+    """Builds a clean uniform-grid HR/RR tachogram directly from an `ecg_beats_csv` DataFrame."""
+    t_peaks = beats_df["R_peak_s"].to_numpy(dtype=np.float64)
+    dur = (
+        float(duration_s)
+        if duration_s is not None
+        else (float(np.nanmax(t_peaks)) + 1.0 / float(fs_grid) if len(t_peaks) else 0.0)
+    )
+    return _tachogram_from_peak_times(
+        t_peaks,
+        duration_s=dur,
+        fs_grid=fs_grid,
+        rr_bounds=rr_bounds,
+        max_gap_s=max_gap_s,
+        fixpeaks_method=fixpeaks_method,
+        interpolation_method=interpolation_method,
+    )
+
+
+def extract_clean_tachogram(
+    rpeaks: np.ndarray,
+    fs: float,
+    n_samples: int,
+    fs_grid: float = 4.0,
+    rr_bounds: tuple[float, float] = (300.0, 2000.0),
+    max_gap_s: float = 5.0,
+    fixpeaks_method: str = "Kubios",
+    interpolation_method: str = "linear",
+) -> dict:
+    """Builds a clean uniform-grid HR/RR tachogram from integer R-peak sample indices."""
+    t_peaks = np.asarray(rpeaks, dtype=np.float64).ravel() / float(fs)
+    return _tachogram_from_peak_times(
+        t_peaks,
+        duration_s=n_samples / float(fs),
+        fs_grid=fs_grid,
+        rr_bounds=rr_bounds,
+        max_gap_s=max_gap_s,
+        fixpeaks_method=fixpeaks_method,
+        interpolation_method=interpolation_method,
+        internal_fs=float(fs),
+    )
+
+
+def extract_edr_from_beats(
+    beats_df: pd.DataFrame,
+    duration_s: float | None = None,
+    fs_grid: float = 8.0,
+) -> dict:
+    """Reconstructs continuous ECG-Derived Respiration (0.16-0.38 Hz) from CSV QRS R-S amplitudes (zero bpm)."""
+    t_beats = beats_df["R_peak_s"].to_numpy(dtype=np.float64)
+    qrs_uv = (
+        beats_df["R_peak_mV"].to_numpy(dtype=np.float64)
+        - beats_df["S_peak_mV"].to_numpy(dtype=np.float64)
+    ) * 1000.0
+    rr_ms = beats_df["rr_ms"].to_numpy(dtype=np.float64)
+
+    dur = float(duration_s) if duration_s is not None else float(np.nanmax(t_beats))
+    n_grid = int(np.floor(dur * float(fs_grid)))
+    t_grid = np.arange(n_grid, dtype=np.float64) / float(fs_grid)
+
+    plausible = (
+        np.isfinite(t_beats)
+        & np.isfinite(rr_ms)
+        & np.isfinite(qrs_uv)
+        & (rr_ms >= 350.0)
+        & (rr_ms <= 1800.0)
+    )
+    t_plaus, q_plaus, rr_plaus = t_beats[plausible], qrs_uv[plausible], rr_ms[plausible]
+    med21 = (
+        pd.Series(q_plaus)
+        .rolling(21, center=True, min_periods=5)
+        .median()
+        .bfill()
+        .ffill()
+        .to_numpy(float)
+    )
+    good_q = np.abs(q_plaus - med21) / np.maximum(med21, 1.0) < 0.35
+
+    t_good, q_good, rr_good = t_plaus[good_q], q_plaus[good_q], rr_plaus[good_q]
+    edr_uv = interp1d(
+        t_good, q_good, kind="cubic", bounds_error=False, fill_value=np.nan
+    )(t_grid)
+    edr_uv[~_valid_span_mask(t_grid, t_good, max_gap_s=5.0)] = np.nan
+
+    edr_fill = (
+        pd.Series(edr_uv)
+        .interpolate(limit=int(round(5.0 * fs_grid)))
+        .bfill()
+        .ffill()
+        .to_numpy(float)
+    )
+    sos_resp = butter(
+        3, (0.16, 0.38), btype="bandpass", fs=float(fs_grid), output="sos"
+    )
+    edr_bp_uv = sosfiltfilt(sos_resp, edr_fill)
+    return {
+        "t_grid": t_grid,
+        "edr_uv": edr_uv,
+        "edr_bp_uv": edr_bp_uv,
+        "raw_phase": np.angle(hilbert(edr_bp_uv)),
+        "beat_t_s": t_good,
+        "beat_qrs_uv": q_good,
+        "beat_rr_ms": rr_good,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Coupling analyses
+# ---------------------------------------------------------------------------
+def align_ecg_segments_with_spindles(
+    subjects: tuple[str, ...] = ("BB0008", "BB0009"),
+    ecg_csv_path: Path = ECG_HYP_CSV,
+) -> pd.DataFrame:
+    """Aligns usable NeuroKit2 HRV segments with YASA total, slow (<13 Hz), and fast (>=13 Hz) spindles."""
+    df = pd.read_csv(ecg_csv_path)
+    df = (
+        df[df["subject"].isin(subjects) & (df["usable_segment"] == 1)]
+        .copy()
+        .replace([np.inf, -np.inf], np.nan)
+    )
+    windows = load_bed_wake_windows(BED_WAKE_CSV)
+    df["seg_start_rel_s"] = df["period"].astype(float) * 1200.0 + df["start"].astype(
+        float
+    )
+    df["seg_end_rel_s"] = df["seg_start_rel_s"] + df["length"].astype(float)
+    df["stage_label"] = df["hypno"].map(STAGE_MAP).fillna("Unknown")
+
+    for col in ("spindle_count", "slow_count", "fast_count"):
+        df[col] = 0
+    for col in (
+        "spindle_density",
+        "slow_density",
+        "fast_density",
+        "spindle_amp_uV",
+        "spindle_freq_Hz",
+    ):
+        df[col] = np.nan
+
+    for (subj, sp), g in df.groupby(["subject", "sp"]):
+        stem = f"{subj}_SP{int(sp)}"
+        off_s, on_s = windows[stem]
+        sp_df = load_spindle_df(SPINDLES_CSV_DIR / "yasa" / f"{stem}.csv", off_s, on_s)
+        mid = (
+            sp_df["mid_rel_s"].to_numpy(float)
+            if not sp_df.empty
+            else np.array([], float)
+        )
+        freqs = (
+            sp_df["frequency_Hz"].to_numpy(float)
+            if not sp_df.empty
+            else np.array([], float)
+        )
+        amps = (
+            sp_df["amplitude_uV"].to_numpy(float)
+            if not sp_df.empty
+            else np.array([], float)
+        )
+
+        for idx, row in g.iterrows():
+            m = (mid >= row["seg_start_rel_s"]) & (mid < row["seg_end_rel_s"])
+            n_sp = int(np.sum(m))
+            n_sl = int(np.sum(m & (freqs < FAST_CUTOFF_HZ)))
+            n_fa = int(np.sum(m & (freqs >= FAST_CUTOFF_HZ)))
+            dur_min = float(row["length"]) / 60.0
+            df.loc[idx, ["spindle_count", "slow_count", "fast_count"]] = [
+                n_sp,
+                n_sl,
+                n_fa,
+            ]
+            if dur_min > 0:
+                df.loc[idx, ["spindle_density", "slow_density", "fast_density"]] = [
+                    n_sp / dur_min,
+                    n_sl / dur_min,
+                    n_fa / dur_min,
+                ]
+            if n_sp > 0:
+                df.loc[idx, ["spindle_amp_uV", "spindle_freq_Hz"]] = [
+                    float(amps[m].mean()),
+                    float(freqs[m].mean()),
+                ]
+
+    df["log10_hf_power"] = np.where(
+        df["hf_power"] > 0, np.log10(df["hf_power"].to_numpy(float)), np.nan
+    )
+    for col in (
+        "spindle_density",
+        "slow_density",
+        "fast_density",
+        "mean_hr_bpm",
+        "rmssd_ms",
+        "hf_power",
+        "lf_hf_ratio",
+    ):
+        df[f"z_{col}"] = df.groupby(["subject", "hypno"])[col].transform(safe_zscore)
+        df[f"z_night_{col}"] = df.groupby(["subject", "sp"])[col].transform(safe_zscore)
+    return df.reset_index(drop=True)
 
 
 def compute_micro_and_infraslow(
     fs_grid: float = 4.0,
     eeg_channel: str = "P3",
 ) -> dict:
-    """Computes N2 vs. SWS HR infraslow PSD and night-level P3 sigma-HR xcorr (0.006-0.04 Hz)."""
+    """Computes N2 vs. SWS HR infraslow PSD and night-level P3 sigma-HR xcorr (0.006-0.04 Hz).
+
+    Reads R-peaks from `outputs/ecg_beats_csv/` and EEG from EDF only for the P3 sigma envelope.
+    """
     max_lag = int(round(60.0 * fs_grid))
     nperseg = int(round(256.0 * fs_grid))
     noverlap = int(round(192.0 * fs_grid))
@@ -293,31 +625,18 @@ def compute_micro_and_infraslow(
     xc_fast_nights, xc_slow_nights, xc_surr_nights = [], [], []
     f_psd: np.ndarray | None = None
 
-    for edf_path in sorted(edf_files):
-        sig_eeg, fs_raw, hyp, art, art_idx = load_recording(edf_path.name, eeg_channel)
+    for stem in discover_ecg_beat_stems():
+        sig_eeg, fs_raw, hyp, art, art_idx = load_recording(f"{stem}.edf", eeg_channel)
         fs = float(fs_raw)
-        ecg_d = load_ecg(edf_path.name)
-        tach = extract_clean_tachogram(ecg_d["rpeaks"], fs, len(hyp), fs_grid=fs_grid)
+        beats_df = load_ecg_beats_df(stem, usecols=("R_peak_s",))
+        tach = extract_tachogram_from_beats(
+            beats_df, duration_s=len(hyp) / fs, fs_grid=fs_grid
+        )
         ihr, vmask = tach["ihr_bpm"], tach["valid_grid_mask"]
         step = int(round(fs / fs_grid))
 
-        # 4s-smoothed fast (13-15.5 Hz) and slow (11-13 Hz) sigma power envelopes downsampled to 4 Hz
-        sos_f = butter(4, (13.0, 15.5), btype="bandpass", fs=fs, output="sos")
-        sos_s = butter(4, (11.0, 13.0), btype="bandpass", fs=fs, output="sos")
-        roll_win = int(round(4.0 * fs))
-        min_p = max(1, int(round(fs)))
-        env_f = (
-            pd.Series(np.abs(hilbert(sosfiltfilt(sos_f, sig_eeg))) ** 2)
-            .rolling(roll_win, center=True, min_periods=min_p)
-            .mean()
-            .to_numpy(float)[::step][: len(ihr)]
-        )
-        env_s = (
-            pd.Series(np.abs(hilbert(sosfiltfilt(sos_s, sig_eeg))) ** 2)
-            .rolling(roll_win, center=True, min_periods=min_p)
-            .mean()
-            .to_numpy(float)[::step][: len(ihr)]
-        )
+        env_f = _bandpass_sigma_envelope(sig_eeg, fs, (13.0, 15.5), step, len(ihr))
+        env_s = _bandpass_sigma_envelope(sig_eeg, fs, (11.0, 13.0), step, len(ihr))
 
         art_clean = art[:, art_idx] == 0
         clean_n2 = ((hyp == 2) & art_clean)[::step][: len(ihr)] & vmask
@@ -326,18 +645,24 @@ def compute_micro_and_infraslow(
         night_xf, night_xs, night_xsur = [], [], []
         for s0, s1 in contiguous_runs(clean_n2, nperseg):
             hr_seg = detrend(ihr[s0:s1])
-            f_p, p_hr = welch(hr_seg, fs=fs_grid, window="hann", nperseg=nperseg, noverlap=noverlap)
+            f_p, p_hr = welch(
+                hr_seg, fs=fs_grid, window="hann", nperseg=nperseg, noverlap=noverlap
+            )
             f_psd = f_p
             psd_hr_n2.append(p_hr)
 
-            f_db = detrend(10.0 * np.log10(np.maximum(env_f[s0:s1], 1e-4)))
-            s_db = detrend(10.0 * np.log10(np.maximum(env_s[s0:s1], 1e-4)))
-            f_inf = sosfiltfilt(sos_infra, f_db)
-            s_inf = sosfiltfilt(sos_infra, s_db)
+            f_inf = sosfiltfilt(
+                sos_infra, detrend(10.0 * np.log10(np.maximum(env_f[s0:s1], 1e-4)))
+            )
+            s_inf = sosfiltfilt(
+                sos_infra, detrend(10.0 * np.log10(np.maximum(env_s[s0:s1], 1e-4)))
+            )
             hr_inf = sosfiltfilt(sos_infra, hr_seg)
             night_xf.append(masked_xcorr_lags(f_inf, hr_inf, max_lag, min_valid=10)[1])
             night_xs.append(masked_xcorr_lags(s_inf, hr_inf, max_lag, min_valid=10)[1])
-            night_xsur.append(masked_xcorr_lags(f_inf, hr_inf[::-1], max_lag, min_valid=10)[1])
+            night_xsur.append(
+                masked_xcorr_lags(f_inf, hr_inf[::-1], max_lag, min_valid=10)[1]
+            )
 
         if night_xf:
             xc_fast_nights.append(np.nanmean(np.vstack(night_xf), axis=0))
@@ -345,7 +670,13 @@ def compute_micro_and_infraslow(
             xc_surr_nights.append(np.nanmean(np.vstack(night_xsur), axis=0))
 
         for s0, s1 in contiguous_runs(clean_sws, nperseg):
-            f_p, p_hr = welch(detrend(ihr[s0:s1]), fs=fs_grid, window="hann", nperseg=nperseg, noverlap=noverlap)
+            f_p, p_hr = welch(
+                detrend(ihr[s0:s1]),
+                fs=fs_grid,
+                window="hann",
+                nperseg=nperseg,
+                noverlap=noverlap,
+            )
             if f_psd is None:
                 f_psd = f_p
             psd_hr_sws.append(p_hr)
@@ -363,73 +694,154 @@ def compute_micro_and_infraslow(
     }
 
 
-def extract_edr_from_ecg(
-    ecg_clean: np.ndarray,
-    polarity: float,
-    rpeaks: np.ndarray,
+def _collect_edr_epoch_rows(
+    stem: str,
+    subj: str,
+    off_s: float,
+    on_s: float,
+    hyp: np.ndarray,
     fs: float,
-    fs_grid: float = 8.0,
+    edr_d: dict,
+    sw_mid_s: np.ndarray,
+    fs_grid: float,
+) -> list[dict]:
+    """Computes 90 s sliding-window respiratory regularity, HR, and SWA density per 30 s epoch."""
+    edr_uv = edr_d["edr_uv"]
+    t_beats_rr, rr_good = edr_d["beat_t_s"], edr_d["beat_rr_ms"]
+    n_epochs = int((on_s - off_s) // 30.0)
+    hyp_m = np.where(hyp == 4, 3, hyp)
+    nperseg_w, noverlap_w = int(round(32.0 * fs_grid)), int(round(16.0 * fs_grid))
+
+    rows: list[dict] = []
+    for ep in range(1, n_epochs - 1):
+        e0, e1 = (
+            int(round((off_s + ep * 30.0) * fs)),
+            int(round((off_s + (ep + 1) * 30.0) * fs)),
+        )
+        s_blk = hyp_m[e0:e1]
+        if len(s_blk) == 0:
+            continue
+        stg = int(stats.mode(s_blk, keepdims=False).mode)
+        if stg not in AASM_STAGE_MAP:
+            continue
+
+        t0_w, t1_w = off_s + (ep - 1) * 30.0, off_s + (ep + 2) * 30.0
+        g0, g1 = int(round(t0_w * fs_grid)), int(round(t1_w * fs_grid))
+        if (
+            g0 < 0
+            or g1 > len(edr_uv)
+            or float(np.mean(np.isfinite(edr_uv[g0:g1]))) < 0.85
+        ):
+            continue
+        bm = (t_beats_rr >= t0_w) & (t_beats_rr < t1_w)
+        if int(np.sum(bm)) < 45:
+            continue
+
+        ew = pd.Series(edr_uv[g0:g1]).interpolate().bfill().ffill().to_numpy(float)
+        f_p, p_e = welch(
+            ew - np.mean(ew),
+            fs=fs_grid,
+            window="hann",
+            nperseg=nperseg_w,
+            noverlap=noverlap_w,
+        )
+        rb = (f_p >= 0.14) & (f_p <= 0.42)
+        pr = p_e[rb] / (np.sum(p_e[rb]) + 1e-12)
+        resp_reg = float(1.0 + np.sum(pr * np.log(pr + 1e-12)) / np.log(len(pr)))
+        resp_brpm = float(f_p[rb][int(np.argmax(p_e[rb]))] * 60.0)
+        hr_bpm = float(np.mean(60000.0 / rr_good[bm]))
+        swa_uv2 = max(int(np.sum((sw_mid_s >= t0_w) & (sw_mid_s < t1_w))) / 1.5, 0.1)
+
+        rows.append(
+            {
+                "stem": stem,
+                "subject": subj,
+                "epoch": ep,
+                "hypno": stg,
+                "stage_label": AASM_STAGE_MAP[stg],
+                "resp_reg": resp_reg,
+                "resp_brpm": resp_brpm,
+                "hr_bpm": hr_bpm,
+                "swa_uv2": swa_uv2,
+                "log10_swa": float(np.log10(swa_uv2)),
+            }
+        )
+    return rows
+
+
+def _build_edr_demo_bundle(
+    stem: str,
+    demo_window_s: tuple[float, float],
+    edr_d: dict,
+    sp_n2: pd.DataFrame,
+    fs_grid: float,
 ) -> dict:
-    """Reconstructs continuous ECG-Derived Respiration (0.16-0.38 Hz) from QRS R-S voltage height (zero bpm)."""
-    ecg_oriented = np.asarray(ecg_clean, dtype=np.float64) * float(polarity)
-    rpeaks = np.asarray(rpeaks, dtype=np.int64).ravel()
-    fs_f = float(fs)
-    t_grid = np.arange(0.0, len(ecg_oriented) / fs_f, 1.0 / float(fs_grid), dtype=np.float64)
-    if len(t_grid) > int(np.floor(len(ecg_oriented) / fs_f * float(fs_grid))):
-        t_grid = t_grid[: int(np.floor(len(ecg_oriented) / fs_f * float(fs_grid)))]
+    """Extracts the short demo window (C3 EEG + EDR + fast spindle spans) for Panel A."""
+    sig_c3, fs_eeg, _, _, _ = load_recording(f"{stem}.edf", "C3")
+    eeg_bp = sosfiltfilt(
+        butter(3, (0.5, 30.0), btype="bandpass", fs=fs_eeg, output="sos"), sig_c3
+    )
+    w0, w1 = demo_window_s
+    i0_e, i1_e = int(round(w0 * fs_eeg)), int(round(w1 * fs_eeg))
+    i0_g, i1_g = int(round(w0 * fs_grid)), int(round(w1 * fs_grid))
 
-    win_rs = max(1, int(round(0.06 * fs_f)))
-    valid_p = rpeaks[(rpeaks > int(round(0.10 * fs_f))) & (rpeaks + int(round(0.10 * fs_f)) < len(ecg_oriented))]
-    qrs_uv = np.array([ecg_oriented[p] - np.min(ecg_oriented[p : p + win_rs]) for p in valid_p], dtype=np.float64) * 1000.0
-
-    rr_ms = np.diff(valid_p) / fs_f * 1000.0
-    t_beats_rr = valid_p[1:] / fs_f
-    qrs_rr = qrs_uv[1:]
-
-    plausible = np.isfinite(rr_ms) & (rr_ms >= 350.0) & (rr_ms <= 1800.0) & np.isfinite(qrs_rr)
-    t_plaus, q_plaus, rr_plaus = t_beats_rr[plausible], qrs_rr[plausible], rr_ms[plausible]
-    med21 = pd.Series(q_plaus).rolling(21, center=True, min_periods=5).median().bfill().ffill().to_numpy(float)
-    good_q = np.abs(q_plaus - med21) / np.maximum(med21, 1.0) < 0.35
-
-    t_good, q_good, rr_good = t_plaus[good_q], q_plaus[good_q], rr_plaus[good_q]
-    edr_uv = interp1d(t_good, q_good, kind="cubic", bounds_error=False, fill_value=np.nan)(t_grid)
-    mask = (t_grid >= t_good[0]) & (t_grid <= t_good[-1])
-    for idx in np.where(np.diff(t_good) > 5.0)[0]:
-        mask &= ~((t_grid > t_good[idx]) & (t_grid < t_good[idx + 1]))
-    edr_uv[~mask] = np.nan
-
-    edr_fill = pd.Series(edr_uv).interpolate(limit=int(round(5.0 * fs_grid))).bfill().ffill().to_numpy(float)
-    sos_resp = butter(3, (0.16, 0.38), btype="bandpass", fs=float(fs_grid), output="sos")
-    edr_bp_uv = sosfiltfilt(sos_resp, edr_fill)
-    raw_phase = np.angle(hilbert(edr_bp_uv))
+    bm_d = (edr_d["beat_t_s"] >= w0) & (edr_d["beat_t_s"] <= w1)
+    q_win = edr_d["beat_qrs_uv"][bm_d]
+    edr_bp_win = edr_d["edr_bp_uv"][i0_g:i1_g]
+    sp_fast = sp_n2[
+        (sp_n2["frequency_Hz"] >= FAST_CUTOFF_HZ)
+        & (sp_n2["start_s"] >= w0)
+        & (sp_n2["end_s"] <= w1)
+    ]
     return {
-        "t_grid": t_grid,
-        "edr_uv": edr_uv,
-        "edr_bp_uv": edr_bp_uv,
-        "raw_phase": raw_phase,
-        "beat_t_s": t_good,
-        "beat_qrs_uv": q_good,
-        "beat_rr_ms": rr_good,
+        "stem": stem,
+        "w0_s": w0,
+        "w1_s": w1,
+        "t_eeg_s": np.arange(i1_e - i0_e, dtype=float) / float(fs_eeg),
+        "eeg_c3_uv": eeg_bp[i0_e:i1_e],
+        "beat_t_rel_s": edr_d["beat_t_s"][bm_d] - w0,
+        "beat_qrs_centered_uv": q_win - float(np.mean(q_win)),
+        "t_edr_rel_s": np.arange(i1_g - i0_g, dtype=float) / fs_grid,
+        "edr_bp_centered_uv": edr_bp_win - float(np.mean(edr_bp_win)),
+        "fast_spans": [
+            (float(s - w0), float(e - w0))
+            for s, e in zip(sp_fast["start_s"], sp_fast["end_s"])
+        ],
     }
 
 
-def _rayleigh_stats(phases: np.ndarray) -> dict:
-    """Computes circular mean angle, PLV, Rayleigh Z, and p-value."""
-    ph = np.asarray(phases, dtype=np.float64)
-    ph = ph[np.isfinite(ph)]
-    n = len(ph)
-    if n == 0:
-        return {"n": 0, "plv": np.nan, "z": np.nan, "p": np.nan, "pref_deg": np.nan}
-    z_vec = np.mean(np.exp(1j * ph))
-    plv = float(np.abs(z_vec))
-    z_stat = float(n * (plv ** 2))
-    return {
-        "n": int(n),
-        "plv": plv,
-        "z": z_stat,
-        "p": float(np.exp(-z_stat)),
-        "pref_deg": float(np.degrees(np.angle(z_vec))),
-    }
+def _run_phase_surrogates(
+    surr_inputs: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    bin_edges: np.ndarray,
+    fs_grid: float,
+    n_surrogates: int,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Runs ±5-15 s time-jitter surrogates for fast-spindle respiratory phase locking."""
+    surr_hists = np.zeros((n_surrogates, len(bin_edges) - 1), dtype=float)
+    surr_z_arr = np.zeros(n_surrogates, dtype=float)
+    j_lo, j_hi = int(round(5.0 * fs_grid)), int(round(15.0 * fs_grid))
+
+    for s_i in range(n_surrogates):
+        sh_ph = []
+        for u_ang, cn2, idx in surr_inputs:
+            jit = rng.choice([-1, 1], size=len(idx)) * rng.integers(
+                j_lo, j_hi + 1, size=len(idx)
+            )
+            j_idx = np.clip(idx + jit, 0, len(u_ang) - 1)
+            j_idx = j_idx[cn2[j_idx]]
+            sh_ph.append(u_ang[j_idx])
+        cat = np.concatenate(sh_ph)
+        cnt, _ = np.histogram(cat, bins=bin_edges)
+        exp = len(cat) / (len(bin_edges) - 1)
+        surr_hists[s_i] = 100.0 * (cnt - exp) / exp
+        surr_z_arr[s_i] = float(len(cat) * (np.abs(np.mean(np.exp(1j * cat))) ** 2))
+
+    return (
+        np.percentile(surr_hists, 5.0, axis=0),
+        np.percentile(surr_hists, 95.0, axis=0),
+        surr_z_arr,
+    )
 
 
 def compute_edr_spindle_and_swa(
@@ -437,8 +849,9 @@ def compute_edr_spindle_and_swa(
     demo_window_s: tuple[float, float] = (5880.0, 5902.0),
     fs_grid: float = 8.0,
     n_surrogates: int = 200,
+    hypart_fs: float = 256.0,
 ) -> dict:
-    """Quantifies EDR respiratory spindle phase-locking and constant-bpm slow-wave coupling across all 14 EDFs."""
+    """Quantifies EDR respiratory spindle phase-locking and constant-bpm slow-wave coupling from CSVs."""
     windows = load_bed_wake_windows(BED_WAKE_CSV)
     rng = np.random.default_rng(42)
 
@@ -448,29 +861,43 @@ def compute_edr_spindle_and_swa(
     ep_rows: list[dict] = []
     demo_bundle = None
 
-    for edf_path in sorted(edf_files):
-        stem = edf_path.stem
+    for stem in discover_ecg_beat_stems():
         subj = stem.split("_")[0]
         off_s, on_s = windows[stem]
-        ecg_d = load_ecg(edf_path.name)
-        fs = float(ecg_d["fs"])
         hyp, art, art_chs = load_hypart(HYPART_DIR / f"{stem}.hypart")
-        art_c3 = art[:, next(i for i, n in enumerate(art_chs) if n.startswith("ArtiFFT C3-"))]
+        art_c3 = art[
+            :, next(i for i, n in enumerate(art_chs) if n.startswith("ArtiFFT C3-"))
+        ]
+        duration_s = len(hyp) / float(hypart_fs)
 
-        edr_d = extract_edr_from_ecg(ecg_d["ecg_clean"], ecg_d["polarity"], ecg_d["rpeaks"], fs, fs_grid=fs_grid)
+        beats_df = load_ecg_beats_df(
+            stem, usecols=("R_peak_s", "R_peak_mV", "S_peak_mV", "rr_ms")
+        )
+        edr_d = extract_edr_from_beats(beats_df, duration_s=duration_s, fs_grid=fs_grid)
         edr_uv, raw_phase = edr_d["edr_uv"], edr_d["raw_phase"]
-        step = int(round(fs / fs_grid))
+        step = int(round(hypart_fs / fs_grid))
 
-        clean_n2 = ((hyp == 2) & (art_c3 == 0))[::step][: len(raw_phase)] & np.isfinite(edr_uv)
+        clean_n2 = ((hyp == 2) & (art_c3 == 0))[::step][: len(raw_phase)] & np.isfinite(
+            edr_uv
+        )
         unif_phase = np.full_like(raw_phase, np.nan)
         n_clean = int(np.sum(clean_n2))
         if n_clean > 10:
-            unif_phase[clean_n2] = 2.0 * np.pi * (stats.rankdata(raw_phase[clean_n2]) / n_clean) - np.pi
+            unif_phase[clean_n2] = (
+                2.0 * np.pi * (stats.rankdata(raw_phase[clean_n2]) / n_clean) - np.pi
+            )
 
-        sp_n2 = pd.read_csv(SPINDLES_CSV_DIR / "yasa" / f"{stem}.csv").query("sleep_stage == 'N2'")
-        for is_fast, label in [(sp_n2["frequency_Hz"] >= FAST_CUTOFF_HZ, "fast"), (sp_n2["frequency_Hz"] < FAST_CUTOFF_HZ, "slow")]:
+        sp_n2 = pd.read_csv(SPINDLES_CSV_DIR / "yasa" / f"{stem}.csv").query(
+            "sleep_stage == 'N2'"
+        )
+        for is_fast, label in (
+            (sp_n2["frequency_Hz"] >= FAST_CUTOFF_HZ, "fast"),
+            (sp_n2["frequency_Hz"] < FAST_CUTOFF_HZ, "slow"),
+        ):
             sub_sp = sp_n2[is_fast]
-            mid_s = 0.5 * (sub_sp["start_s"].to_numpy(float) + sub_sp["end_s"].to_numpy(float))
+            mid_s = 0.5 * (
+                sub_sp["start_s"].to_numpy(float) + sub_sp["end_s"].to_numpy(float)
+            )
             idx = np.clip(np.round(mid_s * fs_grid).astype(int), 0, len(unif_phase) - 1)
             idx = idx[clean_n2[idx]]
             if label == "fast":
@@ -481,76 +908,16 @@ def compute_edr_spindle_and_swa(
 
         sw_df = load_slow_wave_df(SLOW_WAVES_CSV_DIR / f"{stem}.csv", off_s, on_s)
         sw_mid_s = sw_df["mid_rel_s"].to_numpy(float) + off_s
-        n_epochs = int((on_s - off_s) // 30.0)
-        hyp_m = np.where(hyp == 4, 3, hyp)
-        t_beats_rr, rr_good = edr_d["beat_t_s"], edr_d["beat_rr_ms"]
-        nperseg_w, noverlap_w = int(round(32.0 * fs_grid)), int(round(16.0 * fs_grid))
-
-        for ep in range(1, n_epochs - 1):
-            e0, e1 = int(round((off_s + ep * 30.0) * fs)), int(round((off_s + (ep + 1) * 30.0) * fs))
-            s_blk = hyp_m[e0:e1]
-            if len(s_blk) == 0:
-                continue
-            stg = int(stats.mode(s_blk, keepdims=False).mode)
-            if stg not in AASM_STAGE_MAP:
-                continue
-
-            t0_w, t1_w = off_s + (ep - 1) * 30.0, off_s + (ep + 2) * 30.0
-            g0, g1 = int(round(t0_w * fs_grid)), int(round(t1_w * fs_grid))
-            if g0 < 0 or g1 > len(edr_uv) or float(np.mean(np.isfinite(edr_uv[g0:g1]))) < 0.85:
-                continue
-            bm = (t_beats_rr >= t0_w) & (t_beats_rr < t1_w)
-            if int(np.sum(bm)) < 45:
-                continue
-
-            ew = pd.Series(edr_uv[g0:g1]).interpolate().bfill().ffill().to_numpy(float)
-            f_p, p_e = welch(ew - np.mean(ew), fs=fs_grid, window="hann", nperseg=nperseg_w, noverlap=noverlap_w)
-            rb = (f_p >= 0.14) & (f_p <= 0.42)
-            pr = p_e[rb] / (np.sum(p_e[rb]) + 1e-12)
-            resp_reg = float(1.0 + np.sum(pr * np.log(pr + 1e-12)) / np.log(len(pr)))
-            resp_brpm = float(f_p[rb][int(np.argmax(p_e[rb]))] * 60.0)
-            hr_bpm = float(np.mean(60000.0 / rr_good[bm]))
-            sw_count_w = int(np.sum((sw_mid_s >= t0_w) & (sw_mid_s < t1_w)))
-            swa_uv2 = max(sw_count_w / 1.5, 0.1)
-            ep_rows.append(
-                {
-                    "stem": stem,
-                    "subject": subj,
-                    "epoch": ep,
-                    "hypno": stg,
-                    "stage_label": AASM_STAGE_MAP[stg],
-                    "resp_reg": resp_reg,
-                    "resp_brpm": resp_brpm,
-                    "hr_bpm": hr_bpm,
-                    "swa_uv2": swa_uv2,
-                    "log10_swa": float(np.log10(swa_uv2)),
-                }
+        ep_rows.extend(
+            _collect_edr_epoch_rows(
+                stem, subj, off_s, on_s, hyp, hypart_fs, edr_d, sw_mid_s, fs_grid
             )
+        )
 
         if stem == demo_stem:
-            sig_c3, fs_eeg, _, _, _ = load_recording(edf_path.name, "C3")
-            eeg_bp = sosfiltfilt(butter(3, (0.5, 30.0), btype="bandpass", fs=fs_eeg, output="sos"), sig_c3)
-            w0, w1 = demo_window_s
-            i0_e, i1_e = int(round(w0 * fs_eeg)), int(round(w1 * fs_eeg))
-            i0_g, i1_g = int(round(w0 * fs_grid)), int(round(w1 * fs_grid))
-            bm_d = (edr_d["beat_t_s"] >= w0) & (edr_d["beat_t_s"] <= w1)
-            q_win = edr_d["beat_qrs_uv"][bm_d]
-            edr_bp_win = edr_d["edr_bp_uv"][i0_g:i1_g]
-            sp_fast_demo = sp_n2[
-                (sp_n2["frequency_Hz"] >= FAST_CUTOFF_HZ) & (sp_n2["start_s"] >= w0) & (sp_n2["end_s"] <= w1)
-            ]
-            demo_bundle = {
-                "stem": stem,
-                "w0_s": w0,
-                "w1_s": w1,
-                "t_eeg_s": np.arange(i1_e - i0_e, dtype=float) / float(fs_eeg),
-                "eeg_c3_uv": eeg_bp[i0_e:i1_e],
-                "beat_t_rel_s": edr_d["beat_t_s"][bm_d] - w0,
-                "beat_qrs_centered_uv": q_win - float(np.mean(q_win)),
-                "t_edr_rel_s": np.arange(i1_g - i0_g, dtype=float) / fs_grid,
-                "edr_bp_centered_uv": edr_bp_win - float(np.mean(edr_bp_win)),
-                "fast_spans": [(float(s - w0), float(e - w0)) for s, e in zip(sp_fast_demo["start_s"], sp_fast_demo["end_s"])],
-            }
+            demo_bundle = _build_edr_demo_bundle(
+                stem, demo_window_s, edr_d, sp_n2, fs_grid
+            )
 
     fast_all = np.concatenate(fast_ph_by_subj["BB0008"] + fast_ph_by_subj["BB0009"])
     bb8_fast = np.concatenate(fast_ph_by_subj["BB0008"])
@@ -565,25 +932,21 @@ def compute_edr_spindle_and_swa(
         exp = len(ph_arr) / 12.0
         return 100.0 * (cnt - exp) / exp
 
-    surr_hists = np.zeros((n_surrogates, 12), dtype=float)
-    surr_z_arr = np.zeros(n_surrogates, dtype=float)
-    j_lo, j_hi = int(round(5.0 * fs_grid)), int(round(15.0 * fs_grid))
-    for s_i in range(n_surrogates):
-        sh_ph = []
-        for u_ang, cn2, idx in surr_inputs:
-            jit = rng.choice([-1, 1], size=len(idx)) * rng.integers(j_lo, j_hi + 1, size=len(idx))
-            j_idx = np.clip(idx + jit, 0, len(u_ang) - 1)
-            j_idx = j_idx[cn2[j_idx]]
-            sh_ph.append(u_ang[j_idx])
-        cat = np.concatenate(sh_ph)
-        surr_hists[s_i] = _hist_pct(cat)
-        surr_z_arr[s_i] = float(len(cat) * (np.abs(np.mean(np.exp(1j * cat))) ** 2))
+    surr_lo, surr_hi, surr_z_arr = _run_phase_surrogates(
+        surr_inputs, bin_edges, fs_grid, n_surrogates, rng
+    )
 
     epoch_df = pd.DataFrame(ep_rows)
-    epoch_df["zn_resp_reg"] = epoch_df.groupby("stem")["resp_reg"].transform(safe_zscore)
+    epoch_df["zn_resp_reg"] = epoch_df.groupby("stem")["resp_reg"].transform(
+        safe_zscore
+    )
     epoch_df["zn_hr"] = epoch_df.groupby("stem")["hr_bpm"].transform(safe_zscore)
-    epoch_df["delta_log10_swa"] = epoch_df["log10_swa"] - epoch_df.groupby("stem")["log10_swa"].transform("mean")
-    epoch_df["zn_log_swa"] = epoch_df.groupby("stem")["log10_swa"].transform(safe_zscore)
+    epoch_df["delta_log10_swa"] = epoch_df["log10_swa"] - epoch_df.groupby("stem")[
+        "log10_swa"
+    ].transform("mean")
+    epoch_df["zn_log_swa"] = epoch_df.groupby("stem")["log10_swa"].transform(
+        safe_zscore
+    )
 
     return {
         "fast_phases": fast_all,
@@ -595,8 +958,8 @@ def compute_edr_spindle_and_swa(
         "bin_centers_deg": bin_centers_deg,
         "fast_pct": _hist_pct(fast_all),
         "slow_pct": _hist_pct(slow_all),
-        "surr_pct_lo": np.percentile(surr_hists, 5.0, axis=0),
-        "surr_pct_hi": np.percentile(surr_hists, 95.0, axis=0),
+        "surr_pct_lo": surr_lo,
+        "surr_pct_hi": surr_hi,
         "surr_z_arr": surr_z_arr,
         "epoch_df": epoch_df.dropna().reset_index(drop=True),
         "demo": demo_bundle,

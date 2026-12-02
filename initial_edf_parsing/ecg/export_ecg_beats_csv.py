@@ -219,7 +219,7 @@ def export_all_recordings(
         target_names = [p.name for p in edf_files]
 
     n_workers = (
-        min(7, os.cpu_count() or 1) if workers is None else max(1, int(workers))
+        min(3, os.cpu_count() or 1) if workers is None else max(1, int(workers))
     )
     if n_workers <= 1 or len(target_names) <= 1:
         for edf_name in target_names:
@@ -277,8 +277,8 @@ def main() -> None:
     parser.add_argument(
         "--workers",
         type=int,
-        default=min(7, os.cpu_count() or 1),
-        help="Parallel worker processes across EDFs (default: min(7, CPU count); 1 = sequential).",
+        default=min(3, os.cpu_count() or 1),
+        help="Parallel worker processes across EDFs (default: min(3, CPU count); 1 = sequential).",
     )
     args = parser.parse_args()
 
