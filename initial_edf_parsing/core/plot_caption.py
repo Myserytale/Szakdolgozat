@@ -14,6 +14,7 @@ NIGHT_EVOL_FIG_DIR = FIGURES_DIR / "night_evolution"
 SPINDLES_FIG_DIR = FIGURES_DIR / "spindles"
 INFRASLOW_FIG_DIR = FIGURES_DIR / "infraslow"
 ECG_FIG_DIR = FIGURES_DIR / "ecg"
+COUPLING_FIG_DIR = FIGURES_DIR / "coupling"
 
 _TTF_DIR = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
 _META_KEY = "szakdolg_orig_height"
@@ -122,6 +123,13 @@ PLOT_CAPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
         (
             "Data & Method: Non-overlapping 300 s (5-min) windows sliced within continuous N2 bouts across all 14 EDFs (≤20% C3 EEG artifact; clean-EEG normalized spindle density), equalizing window duration across HF-HRV and RMSSD.",
             "What It Shows: Fixed-duration sensitivity check (marker size proportional to window count n; range in legend) testing whether recording-specific spindle–HRV Spearman ρ trajectories hold when segment-length variability is removed.",
+        ),
+    ),
+    "sw_spindle_coupling": (
+        "Figure Legend — Slow-Wave–Locked Sigma Envelope Coupling (sw_spindle_coupling.py)",
+        (
+            "Data & Method: All 14 raw 256 Hz EDFs (BB0008 & BB0009; C3), negated to surface-positive-up (physical_max < physical_min); artifact-clean ±1.5 s epochs around YASA NREM slow-wave NegPeak (0.3–1.5 Hz), averaged with fast (13–16 Hz) and slow (11–13 Hz) Hilbert sigma envelopes (% change vs. ±1.5 s mean, Mean ± SEM across nights).",
+            "What It Shows: Fast spindle amplitude dips during the hyperpolarized down-state (t = 0 s) and surges sharply on the depolarizing slow-wave up-state peak (~+0.47 s).",
         ),
     ),
 }
