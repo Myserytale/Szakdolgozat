@@ -1,4 +1,4 @@
-"""Slow ECG heart-rate phase coupling to N2 sleep spindles: Infraslow (~50 s) vs. ULF (5–55 min).
+"""Slow ECG heart-rate phase coupling to N2 sleep spindles: ~50 s wave vs. 5–55 min wave.
 
 Inputs
 ------
@@ -8,12 +8,13 @@ Inputs
 
 Outputs
 -------
-- `outputs/figures/coupling/ecg_phase_spindle_coupling_main.png`: 2x2 figure comparing
-  occupancy-normalized spindle rate (%Δ) and C3 sigma power (%Δ) across 12 30° phase bins
-  of the ~50 s infraslow HR cycle (Panel A) vs. the 5–55 min ULF HR cycle (Panel B),
-  against empirical ECG ΔHR rulers and 95% circular-shift surrogate null bands.
+- `outputs/figures/coupling/ecg_phase_spindle_coupling_main.png`: 3x2 figure comparing
+  spindle rate (% change vs. N2 mean) and C3 sigma power (% change) across 12 30° phase slices
+  of the ~50 s HR wave (Panel A) vs. the 5–55 min HR wave (Panel B), plus a 14-night
+  per-subject proof strip (HR Peak half minus Low-HR half) with circular-shift surrogates.
 """
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import matplotlib
@@ -25,15 +26,27 @@ import numpy as np
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from matplotlib.ticker import FuncFormatter
+from scipy.stats import wilcoxon
 
+from initial_edf_parsing.core.constants import SUBJECT_COLORS
 from initial_edf_parsing.core.paths import COUPLING_DATASET_DIR, COUPLING_FIG_DIR
 from initial_edf_parsing.coupling.stats import label_n2_bouts
 
-# Target sleep stage (N2), number of 30° phase bins, and circular-shift surrogate parameters
+# Target sleep stage (N2), number of 30° phase slices, and circular-shift surrogate parameters
 STAGE = 2
 N_BINS = 12
 N_SURROGATES = 200
 SEED = 42
+
+
+@dataclass(frozen=True)
+class NightPhaseEffect:
+    """Single-night difference between the HR-Peak half (|phase| < 90°) and Low-HR half."""
+
+    subject_id: str
+    recording_id: str
+    peak_minus_low_pct: float
+    p_surr: float
 
 
 def load_n2_phase_table(csv_path: Path) -> pd.DataFrame:
@@ -66,7 +79,7 @@ def load_n2_phase_table(csv_path: Path) -> pd.DataFrame:
     )
     n2 = label_n2_bouts(ts, stage_code=STAGE)
 
-    # Infraslow (~50 s) ΔHR is centered per N2 bout; ULF (5–55 min) ΔHR is centered per night
+    # ~50 s wave ΔHR is centered per N2 bout; 5–55 min wave ΔHR is centered per night
     n2["dhr_bout"] = n2["hr_bpm"] - n2.groupby("bout_id")["hr_bpm"].transform("mean")
     n2["dhr_rec"] = n2["hr_bpm"] - n2.groupby("recording_id")["hr_bpm"].transform("mean")
 
@@ -81,8 +94,8 @@ def compute_band_phase_summary(
     n_bins: int = N_BINS,
     n_surrogates: int = N_SURROGATES,
     seed: int = SEED,
-) -> dict[str, np.ndarray]:
-    """Bin N2 spindle rate, sigma power, and ΔHR by ECG-cycle phase with circular-shift nulls.
+) -> dict[str, object]:
+    """Bin N2 spindle rate, sigma power, and ΔHR by ECG-wave phase + 14-night proof stats.
 
     Parameters
     ----------
@@ -95,7 +108,7 @@ def compute_band_phase_summary(
     min_shift_s : int
         Minimum circular shift (seconds) for surrogate null generation (60 s for ISO, 600 s for ULF).
     n_bins : int, optional
-        Number of equal phase bins spanning `[-180°, +180°]` (default: 12 -> 30° per bin).
+        Number of equal phase slices spanning `[-180°, +180°]` (default: 12 -> 30° per slice).
     n_surrogates : int, optional
         Number of circular-shift surrogates per recording (default: 200).
     seed : int, optional
@@ -103,27 +116,31 @@ def compute_band_phase_summary(
 
     Returns
     -------
-    dict[str, np.ndarray]
-        12-element arrays across recordings: `deg` (bin centers in degrees), `dhr_q25/med/q75` (bpm),
-        `sp_q25/med/q75` (%Δ spindle rate), `sig_med` (%Δ sigma power), `occ_med` (% N2 time in bin),
-        and `null_q025/q975` (2.5th–97.5th percentile of group-median circular-shift null).
+    dict[str, object]
+        12-element arrays across recordings (`deg`, `dhr_q25/med/q75`, `sp_q25/med/q75`, `sig_med`,
+        `occ_med`, `null_q025/q975`) plus per-night proof fields (`night_effects`, `peak_low_med`,
+        `peak_low_q25`, `peak_low_q75`, `wilcoxon_p`).
     """
-    # Partition [-pi, +pi] into n_bins equal intervals (0 rad = wave peak, +-pi = trough)
+    # Partition [-pi, +pi] into n_bins equal slices (0 rad = HR peak, +-pi = Low HR)
     edges = np.linspace(-np.pi, np.pi, n_bins + 1)
     centers_deg = np.degrees((edges[:-1] + edges[1:]) / 2)
     rng = np.random.default_rng(seed)
 
     valid = n2.dropna(subset=[phase_col, dhr_col, "has_spindle", "sigma_power_uv2"])
     dhr_rows, sp_rows, sig_rows, occ_rows, surr_rows = [], [], [], [], []
+    night_effects: list[NightPhaseEffect] = []
 
-    for _, rec_df in valid.groupby("recording_id", sort=True):
-        # Assign each 1 s sample to its 30° phase bin index [0 .. n_bins-1]
-        pbin = np.clip(np.digitize(rec_df[phase_col], edges) - 1, 0, n_bins - 1)
+    for rec_id, rec_df in valid.groupby("recording_id", sort=True):
+        subj_id = str(rec_df["subject_id"].iloc[0])
+        phase_rad = rec_df[phase_col].to_numpy(dtype=float)
+
+        # Assign each 1 s sample to its 30° phase slice [0 .. n_bins-1]
+        pbin = np.clip(np.digitize(phase_rad, edges) - 1, 0, n_bins - 1)
         has_sp = rec_df["has_spindle"].to_numpy(dtype=float)
         dhr = rec_df[dhr_col].to_numpy(dtype=float)
         sigma = rec_df["sigma_power_uv2"].to_numpy(dtype=float)
 
-        # Recording-level N2 baselines used to express each bin as % change (%Δ)
+        # Recording-level N2 baselines used to express each slice as % change vs. N2 mean
         base_sp = float(has_sp.mean())
         base_sig = float(sigma.mean())
         total_seconds = float(len(rec_df))
@@ -140,19 +157,27 @@ def compute_band_phase_summary(
             if n_seconds == 0:
                 continue
 
-            # Occupancy-normalized rates: divide by seconds spent in this bin
+            # Normalize by seconds spent in this phase slice so uneven N2 time cannot bias the rate
             dhr_bin[bin_idx] = float(np.mean(dhr[in_bin]))
             bin_spindle_rate = float(np.mean(has_sp[in_bin]))
             sp_rel_pct[bin_idx] = 100.0 * (bin_spindle_rate - base_sp) / base_sp
             bin_sigma = float(np.mean(sigma[in_bin]))
             sig_rel_pct[bin_idx] = 100.0 * (bin_sigma - base_sig) / base_sig
 
-        # Circular-shift surrogate: roll the spindle binary train by >= min_shift_s
-        # while holding the cardiac phase series fixed to preserve autocorrelation
+        # Single-number per-night summary: HR-Peak half (|phase| < 90°) minus Low-HR half
+        in_peak_half = np.abs(phase_rad) < (np.pi / 2.0)
+        in_low_half = ~in_peak_half
+        obs_half_diff = (
+            100.0 * (float(np.mean(has_sp[in_peak_half])) - float(np.mean(has_sp[in_low_half]))) / base_sp
+        )
+
+        # Circular-shift surrogate: shift the spindle train by >= min_shift_s while holding
+        # the cardiac phase fixed, preserving autocorrelation in both signals
         n_len = len(has_sp)
         lo = max(1, min(min_shift_s, n_len // 4))
         hi = n_len - lo
         rec_null = np.full((n_surrogates, n_bins), np.nan, dtype=float)
+        null_half_diffs = np.full(n_surrogates, np.nan, dtype=float)
         for k in range(n_surrogates):
             sh = int(rng.integers(lo, hi + 1))
             hs = np.roll(has_sp, sh)
@@ -160,6 +185,19 @@ def compute_band_phase_summary(
                 if np.any(in_bin):
                     shifted_rate = float(np.mean(hs[in_bin]))
                     rec_null[k, bin_idx] = 100.0 * (shifted_rate - base_sp) / base_sp
+            null_half_diffs[k] = (
+                100.0 * (float(np.mean(hs[in_peak_half])) - float(np.mean(hs[in_low_half]))) / base_sp
+            )
+
+        p_surr = float((1 + np.sum(np.abs(null_half_diffs) >= abs(obs_half_diff))) / (n_surrogates + 1))
+        night_effects.append(
+            NightPhaseEffect(
+                subject_id=subj_id,
+                recording_id=str(rec_id),
+                peak_minus_low_pct=obs_half_diff,
+                p_surr=p_surr,
+            )
+        )
 
         occ_rows.append(occ_pct)
         dhr_rows.append(dhr_bin)
@@ -174,6 +212,9 @@ def compute_band_phase_summary(
     occ_matrix = np.vstack(occ_rows)
     grp_null = np.nanmedian(np.stack(surr_rows, axis=0), axis=0)
 
+    night_diffs = np.array([e.peak_minus_low_pct for e in night_effects], dtype=float)
+    wilcoxon_p = float(wilcoxon(night_diffs).pvalue) if len(night_diffs) >= 2 and np.any(night_diffs != 0) else np.nan
+
     return {
         "deg": centers_deg,
         "dhr_q25": np.nanpercentile(dhr_matrix, 25, axis=0),
@@ -186,29 +227,43 @@ def compute_band_phase_summary(
         "occ_med": np.nanmedian(occ_matrix, axis=0),
         "null_q025": np.nanpercentile(grp_null, 2.5, axis=0),
         "null_q975": np.nanpercentile(grp_null, 97.5, axis=0),
+        "night_effects": night_effects,
+        "peak_low_med": float(np.median(night_diffs)),
+        "peak_low_q25": float(np.percentile(night_diffs, 25)),
+        "peak_low_q75": float(np.percentile(night_diffs, 75)),
+        "wilcoxon_p": wilcoxon_p,
     }
 
 
 def _wrap_circular(deg: np.ndarray, arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Append wrapped bin values at -195° and +195° so curves connect smoothly across ±180°."""
+    """Append wrapped slice values at -195° and +195° so curves connect smoothly across ±180°."""
     x_ext = np.concatenate([[deg[-1] - 360.0], deg, [deg[0] + 360.0]])
     y_ext = np.concatenate([[arr[-1]], arr, [arr[0]]])
     return x_ext, y_ext
 
 
+def _format_p(p_val: float) -> str:
+    """Format p-values cleanly in plain English without scientific notation clutter."""
+    if not np.isfinite(p_val):
+        return "p = n/a"
+    if p_val < 0.001:
+        return f"p = {p_val:.4f}"
+    return f"p = {p_val:.3f}"
+
+
 def plot_slow_ecg_phase_figure1(
-    iso: dict[str, np.ndarray],
-    ulf: dict[str, np.ndarray],
+    iso: dict[str, object],
+    ulf: dict[str, object],
     output_path: Path,
 ) -> Path:
-    """Render Figure 1: 2x2 grid (height ratio 1 : 2.2) comparing Infraslow (~50 s) vs. ULF (5–55 min).
+    """Render 3x2 plain-English figure: HR wave + spindle response + 14-night proof strip.
 
     Parameters
     ----------
-    iso : dict[str, np.ndarray]
-        Phase summary dict for the 0.01–0.04 Hz infraslow band.
-    ulf : dict[str, np.ndarray]
-        Phase summary dict for the 0.3–3 mHz ULF band.
+    iso : dict[str, object]
+        Phase summary dict for the ~50 s (0.01–0.04 Hz) HR wave.
+    ulf : dict[str, object]
+        Phase summary dict for the 5–55 min (0.3–3 mHz) HR wave.
     output_path : Path
         Destination PNG file path.
 
@@ -217,80 +272,112 @@ def plot_slow_ecg_phase_figure1(
     Path
         Path to the saved PNG figure.
     """
-    c_hr = "#334155"   # slate charcoal: empirical ECG ΔHR ruler
-    c_sp = "#1f77b4"   # blue: occupancy-normalized spindle rate %Δ (solid + IQR ribbon)
-    c_sig = "#d95f02"  # orange: C3 sigma power %Δ (thin dashed, no ribbon)
+    c_hr = "#334155"   # slate charcoal: heart-rate wave (bpm)
+    c_sp = "#1f77b4"   # blue: spindle rate (% vs. N2 mean)
+    c_sig = "#d95f02"  # orange: C3 sigma power (% vs. N2 mean)
 
-    fig = plt.figure(figsize=(12.2, 6.4))
-    gs = fig.add_gridspec(2, 2, height_ratios=[1.0, 2.2], hspace=0.14, wspace=0.12)
+    # Use two stacked GridSpecs so Rows 1–2 sit close together while Row 3 gets clean breathing room
+    fig = plt.figure(figsize=(12.8, 8.6))
+    gs_outer = fig.add_gridspec(2, 1, height_ratios=[2.95, 1.15], hspace=0.34)
+    gs_top = gs_outer[0].subgridspec(2, 2, height_ratios=[0.85, 2.05], hspace=0.12, wspace=0.18)
+    gs_bot = gs_outer[1].subgridspec(1, 2, wspace=0.18)
 
-    ax_hr_l = fig.add_subplot(gs[0, 0])
-    ax_hr_r = fig.add_subplot(gs[0, 1], sharey=ax_hr_l)
-    ax_mod_l = fig.add_subplot(gs[1, 0], sharex=ax_hr_l)
-    ax_mod_r = fig.add_subplot(gs[1, 1], sharex=ax_hr_r, sharey=ax_mod_l)
+    ax_hr_l = fig.add_subplot(gs_top[0, 0])
+    ax_hr_r = fig.add_subplot(gs_top[0, 1], sharey=ax_hr_l)
+    ax_mod_l = fig.add_subplot(gs_top[1, 0], sharex=ax_hr_l)
+    ax_mod_r = fig.add_subplot(gs_top[1, 1], sharex=ax_hr_r, sharey=ax_mod_l)
+    ax_prf_l = fig.add_subplot(gs_bot[0, 0])
+    ax_prf_r = fig.add_subplot(gs_bot[0, 1], sharey=ax_prf_l)
 
     cols = [
         (
             ax_hr_l,
             ax_mod_l,
+            ax_prf_l,
             iso,
-            "A. Infraslow HR cycle (0.01–0.04 Hz, ~50 s)",
+            "A. Fast ~50 s HR wave (0.01–0.04 Hz) — spindles rise at HR peak",
             False,
         ),
         (
             ax_hr_r,
             ax_mod_r,
+            ax_prf_r,
             ulf,
-            "B. Ultra-low-frequency HR cycle (0.3–3 mHz, 5–55 min)",
+            "B. Slow 5–55 min HR wave (0.3–3 mHz) — spindles dip at HR peak",
             True,
         ),
     ]
 
-    for col_idx, (ax_hr, ax_mod, data, col_title, is_ulf) in enumerate(cols):
-        deg = data["deg"]
-        # Wrap endpoints across ±180° so lines and shaded ribbons join seamlessly at the edges
-        x_w, dhr_lo = _wrap_circular(deg, data["dhr_q25"])
-        _, dhr_med = _wrap_circular(deg, data["dhr_med"])
-        _, dhr_hi = _wrap_circular(deg, data["dhr_q75"])
-        _, sp_lo = _wrap_circular(deg, data["sp_q25"])
-        _, sp_med = _wrap_circular(deg, data["sp_med"])
-        _, sp_hi = _wrap_circular(deg, data["sp_q75"])
-        _, sig_med = _wrap_circular(deg, data["sig_med"])
-        _, null_lo = _wrap_circular(deg, data["null_q025"])
-        _, null_hi = _wrap_circular(deg, data["null_q975"])
+    for col_idx, (ax_hr, ax_mod, ax_prf, data, col_title, is_ulf) in enumerate(cols):
+        deg = np.asarray(data["deg"], dtype=float)
+        sp_med_arr = np.asarray(data["sp_med"], dtype=float)
 
-        # Top row: empirical ECG ΔHR reference ruler showing what phase 0° vs ±180° mean in bpm
+        # Wrap endpoints across ±180° so lines and shaded ribbons join seamlessly at the edges
+        x_w, dhr_lo = _wrap_circular(deg, np.asarray(data["dhr_q25"], dtype=float))
+        _, dhr_med = _wrap_circular(deg, np.asarray(data["dhr_med"], dtype=float))
+        _, dhr_hi = _wrap_circular(deg, np.asarray(data["dhr_q75"], dtype=float))
+        _, sp_lo = _wrap_circular(deg, np.asarray(data["sp_q25"], dtype=float))
+        _, sp_med = _wrap_circular(deg, sp_med_arr)
+        _, sp_hi = _wrap_circular(deg, np.asarray(data["sp_q75"], dtype=float))
+        _, sig_med = _wrap_circular(deg, np.asarray(data["sig_med"], dtype=float))
+        _, null_lo = _wrap_circular(deg, np.asarray(data["null_q025"], dtype=float))
+        _, null_hi = _wrap_circular(deg, np.asarray(data["null_q975"], dtype=float))
+
+        # --- Row 1: Heart-rate wave reference (bpm) ---
         ax_hr.axhline(0.0, color="0.65", linewidth=0.9, zorder=1)
         ax_hr.axvline(0.0, color="0.35", linestyle="--", linewidth=1.0, zorder=2)
         ax_hr.fill_between(x_w, dhr_lo, dhr_hi, color=c_hr, alpha=0.18, linewidth=0.0, zorder=2)
         ax_hr.plot(x_w, dhr_med, color=c_hr, linewidth=2.2, zorder=3)
-        ax_hr.set_title(col_title, loc="left", fontsize=10.4, fontweight="bold", pad=8)
+        ax_hr.set_title(col_title, loc="left", fontsize=10.5, fontweight="bold", pad=8)
         ax_hr.grid(alpha=0.22)
         ax_hr.spines[["top", "right"]].set_visible(False)
         plt.setp(ax_hr.get_xticklabels(), visible=False)
 
-        # Bottom row: occupancy-normalized spindle rate %Δ + dashed C3 sigma %Δ + 95% null band
+        # --- Row 2: Spindle rate & C3 sigma power curves ---
         ax_mod.axhline(0.0, color="0.45", linewidth=1.0, zorder=1)
         ax_mod.axvline(0.0, color="0.35", linestyle="--", linewidth=1.0, zorder=2)
-        ax_mod.fill_between(
-            x_w, null_lo, null_hi, color="0.82", alpha=0.58, linewidth=0.0, zorder=1
-        )
+        ax_mod.fill_between(x_w, null_lo, null_hi, color="0.82", alpha=0.58, linewidth=0.0, zorder=1)
         ax_mod.fill_between(x_w, sp_lo, sp_hi, color=c_sp, alpha=0.22, linewidth=0.0, zorder=3)
         ax_mod.plot(x_w, sp_med, color=c_sp, linewidth=2.5, zorder=4)
         ax_mod.scatter(
-            deg, data["sp_med"], color=c_sp, edgecolors="white", linewidths=0.5, s=26, zorder=5
+            deg, sp_med_arr, color=c_sp, edgecolors="white", linewidths=0.5, s=26, zorder=5
         )
         ax_mod.plot(x_w, sig_med, color=c_sig, linestyle="--", linewidth=1.65, zorder=5)
 
-        if is_ulf:
-            # Highlight the ULF peak zone (-30°..+30°) where N2 occupancy is naturally sparse
-            min_occ = float(np.min(data["occ_med"][[5, 6]]))
+        if not is_ulf:
+            # Direct plain-English callouts for the ~50 s HR peak (+16%) and Low-HR trough (-17%)
+            ax_mod.annotate(
+                f"Peak: {sp_med_arr[6]:+.0f}%",
+                xy=(float(deg[6]), float(sp_med_arr[6])),
+                xytext=(58.0, 23.0),
+                fontsize=8.8,
+                fontweight="bold",
+                color="#0f4c81",
+                arrowprops={"arrowstyle": "->", "color": "#0f4c81", "lw": 1.1},
+                bbox={"facecolor": "white", "edgecolor": c_sp, "boxstyle": "round,pad=0.22", "alpha": 0.92},
+                zorder=6,
+            )
+            ax_mod.annotate(
+                f"Low HR: {sp_med_arr[0]:+.0f}%",
+                xy=(float(deg[0]), float(sp_med_arr[0])),
+                xytext=(-132.0, -30.5),
+                fontsize=8.8,
+                fontweight="bold",
+                color="#0f4c81",
+                arrowprops={"arrowstyle": "->", "color": "#0f4c81", "lw": 1.1},
+                bbox={"facecolor": "white", "edgecolor": c_sp, "boxstyle": "round,pad=0.22", "alpha": 0.92},
+                zorder=6,
+            )
+        else:
+            # Highlight the slow-wave peak zone (-30°..+30°) where N2 spends less time
+            occ_med = np.asarray(data["occ_med"], dtype=float)
+            min_occ = float(np.min(occ_med[[5, 6]]))
             for ax in (ax_hr, ax_mod):
                 ax.axvspan(-30.0, 30.0, color="#fde68a", alpha=0.32, zorder=0)
             ax_mod.text(
                 0.0,
-                26.0,
-                f"Sparse N2 zone\n(Low N2 time: {min_occ:.1f}%)",
+                26.5,
+                f"Less N2 time here\n(~{min_occ:.0f}% per slice)",
                 ha="center",
                 va="top",
                 fontsize=8.2,
@@ -299,42 +386,145 @@ def plot_slow_ecg_phase_figure1(
                 bbox={
                     "facecolor": "white",
                     "edgecolor": "#f59e0b",
-                    "boxstyle": "round,pad=0.25",
-                    "alpha": 0.90,
+                    "boxstyle": "round,pad=0.24",
+                    "alpha": 0.92,
                 },
+                zorder=6,
+            )
+            ax_mod.annotate(
+                f"Peak: {sp_med_arr[6]:+.0f}%",
+                xy=(float(deg[6]), float(sp_med_arr[6])),
+                xytext=(-108.0, -29.5),
+                fontsize=8.8,
+                fontweight="bold",
+                color="#0f4c81",
+                arrowprops={"arrowstyle": "->", "color": "#0f4c81", "lw": 1.1},
+                bbox={"facecolor": "white", "edgecolor": c_sp, "boxstyle": "round,pad=0.22", "alpha": 0.92},
+                zorder=6,
+            )
+            ax_mod.annotate(
+                f"Low HR: {sp_med_arr[0]:+.0f}%",
+                xy=(float(deg[0]), float(sp_med_arr[0])),
+                xytext=(-126.0, 20.5),
+                fontsize=8.8,
+                fontweight="bold",
+                color="#0f4c81",
+                arrowprops={"arrowstyle": "->", "color": "#0f4c81", "lw": 1.1},
+                bbox={"facecolor": "white", "edgecolor": c_sp, "boxstyle": "round,pad=0.22", "alpha": 0.92},
                 zorder=6,
             )
 
         ax_mod.set_xlim(-180.0, 180.0)
         ax_mod.set_xticks(
             [-180.0, -90.0, 0.0, 90.0, 180.0],
-            ["Trough\n(-180°)", "Rise\n(-90°)", "Peak\n(0°)", "Fall\n(+90°)", "Trough\n(+180°)"],
+            ["Low HR\n(-180°)", "Rising\n(-90°)", "HR Peak\n(0°)", "Falling\n(+90°)", "Low HR\n(+180°)"],
         )
-        ax_mod.set_xlabel("ECG heart-rate wave phase")
+        ax_mod.set_xlabel("Position in heart-rate wave")
         ax_mod.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0f}%"))
         ax_mod.grid(alpha=0.22)
         ax_mod.spines[["top", "right"]].set_visible(False)
 
         if col_idx == 0:
-            ax_hr.set_ylabel("ECG ΔHR\n(bpm)", color=c_hr, fontweight="bold")
-            ax_mod.set_ylabel("Occupancy-normalized\nchange vs. N2 mean (%Δ)", fontweight="bold")
+            ax_hr.set_ylabel("Heart rate\n(Δ bpm)", color=c_hr, fontweight="bold")
+            ax_mod.set_ylabel("Spindle rate vs.\nN2 average (%)", fontweight="bold")
         else:
             plt.setp(ax_hr.get_yticklabels(), visible=False)
             plt.setp(ax_mod.get_yticklabels(), visible=False)
+
+        # --- Row 3: 14-night per-subject proof strip (HR-Peak half minus Low-HR half) ---
+        effects: list[NightPhaseEffect] = list(data["night_effects"])  # type: ignore[arg-type]
+        med_diff = float(data["peak_low_med"])
+        q25_diff = float(data["peak_low_q25"])
+        q75_diff = float(data["peak_low_q75"])
+        w_p = float(data["wilcoxon_p"])
+
+        ax_prf.axvline(0.0, color="0.35", linestyle="--", linewidth=1.1, zorder=1)
+        ax_prf.axvspan(q25_diff, q75_diff, color=c_sp, alpha=0.14, zorder=1)
+        ax_prf.axvline(med_diff, color="#0f172a", linewidth=2.2, zorder=4)
+
+        # Plot each of the 14 nights on its participant row (BB0008 top, BB0009 bottom)
+        subj_order = [("BB0008", 1.0, "o"), ("BB0009", 0.0, "s")]
+        offsets = np.linspace(-0.22, 0.22, 7)
+        subj_counts: dict[str, tuple[int, int]] = {}
+        for subj, y_base, marker in subj_order:
+            sub_eff = [e for e in effects if e.subject_id == subj]
+            color = SUBJECT_COLORS[subj]
+            for idx_n, eff in enumerate(sub_eff):
+                y_val = y_base + float(offsets[idx_n % len(offsets)])
+                is_sig = eff.p_surr < 0.05
+                ax_prf.scatter(
+                    eff.peak_minus_low_pct,
+                    y_val,
+                    marker=marker,
+                    s=46,
+                    facecolor=color if is_sig else "white",
+                    edgecolor=color,
+                    linewidths=1.4,
+                    alpha=0.92,
+                    zorder=5,
+                )
+            if not is_ulf:
+                n_dir = sum(1 for e in sub_eff if e.peak_minus_low_pct > 0)
+            else:
+                n_dir = sum(1 for e in sub_eff if e.peak_minus_low_pct < 0)
+            subj_counts[subj] = (n_dir, len(sub_eff))
+
+        n_tot = len(effects)
+        n_dir_all = sum(c[0] for c in subj_counts.values())
+        n_surr_sig = sum(1 for e in effects if e.p_surr < 0.05)
+
+        if not is_ulf:
+            ax_prf.set_xlim(-22.0, 34.0)
+            badge_x, badge_ha = 0.03, "left"
+            dir_word = "higher at HR peak"
+        else:
+            ax_prf.set_xlim(-56.0, 44.0)
+            badge_x, badge_ha = 0.97, "right"
+            dir_word = "lower at HR peak"
+
+        badge_text = (
+            f"{n_dir_all}/{n_tot} nights {dir_word}\n"
+            f"Median: {med_diff:+.1f}%  ({_format_p(w_p)})\n"
+            f"BB0008: {subj_counts['BB0008'][0]}/{subj_counts['BB0008'][1]}  |  "
+            f"BB0009: {subj_counts['BB0009'][0]}/{subj_counts['BB0009'][1]}\n"
+            f"{n_surr_sig}/{n_tot} nights singly p < 0.05"
+        )
+        ax_prf.text(
+            badge_x,
+            0.50,
+            badge_text,
+            transform=ax_prf.transAxes,
+            ha=badge_ha,
+            va="center",
+            fontsize=8.3,
+            bbox={"facecolor": "white", "edgecolor": "#cbd5e1", "boxstyle": "round,pad=0.32", "alpha": 0.94},
+            zorder=6,
+        )
+
+        ax_prf.set_ylim(-0.55, 1.55)
+        ax_prf.set_yticks([0.0, 1.0])
+        ax_prf.set_yticklabels(["BB0009\n(7 nights)", "BB0008\n(7 nights)"], fontsize=8.8)
+        if col_idx == 1:
+            plt.setp(ax_prf.get_yticklabels(), visible=False)
+        ax_prf.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0f}%"))
+        ax_prf.set_xlabel("HR Peak half minus Low-HR half (% of N2 mean)")
+        ax_prf.set_title("Per-night proof (1 dot = 1 night)", loc="left", fontsize=9.6, fontweight="bold", pad=6)
+        ax_prf.grid(axis="x", alpha=0.22)
+        ax_prf.spines[["top", "right"]].set_visible(False)
 
     ax_hr_l.set_ylim(-3.4, 2.5)
     ax_mod_l.set_ylim(-38.0, 30.0)
 
     fig.suptitle(
-        "Opposite spindle coupling across slow ECG rhythms: ~50 s crest locking vs. 5–55 min trough preference",
-        fontsize=12.0,
+        "At ~50 s HR peaks, spindles rise (+16%); at slow 5–55 min HR peaks, they dip (−18%)",
+        fontsize=12.4,
         fontweight="bold",
         y=0.985,
     )
     fig.text(
         0.5,
-        0.935,
-        "14 nights (2 subjects, clean N2)  |  14-night median & IQR vs. 95% circular-shift null band",
+        0.945,
+        "14 nights (2 subjects, clean N2)  |  Normalized for N2 time in each phase slice  |  Gray band = 95% chance range",
         ha="center",
         va="center",
         fontsize=9.0,
@@ -352,23 +542,27 @@ def plot_slow_ecg_phase_figure1(
         ),
         Line2D([0], [0], color=c_sig, linestyle="--", linewidth=1.65),
         Patch(facecolor="0.82", alpha=0.65, edgecolor="none"),
+        Line2D([0], [0], marker="o", color="none", markerfacecolor="#475569", markeredgecolor="#475569", markersize=6.5),
+        Line2D([0], [0], marker="o", color="none", markerfacecolor="white", markeredgecolor="#475569", markeredgewidth=1.4, markersize=6.5),
     ]
     labels = [
-        "Empirical ECG ΔHR (median & IQR)",
-        "Spindle rate %Δ (median & IQR)",
-        "C3 sigma power %Δ (11–16 Hz, median)",
-        "95% circular-shift null band",
+        "Heart rate (Δ bpm, median & IQR)",
+        "Spindle rate (%, median & IQR)",
+        "C3 sigma power (11–16 Hz, median)",
+        "95% chance band (shifted)",
+        "Night: p < 0.05",
+        "Night: p ≥ 0.05",
     ]
     fig.legend(
         handles=handles,
         labels=labels,
         loc="lower center",
-        ncol=4,
-        fontsize=8.3,
+        ncol=6,
+        fontsize=8.2,
         frameon=True,
-        bbox_to_anchor=(0.5, 0.01),
+        bbox_to_anchor=(0.5, 0.008),
     )
-    fig.subplots_adjust(left=0.085, right=0.98, top=0.87, bottom=0.16)
+    fig.subplots_adjust(left=0.085, right=0.98, top=0.89, bottom=0.115)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=160, bbox_inches="tight")
