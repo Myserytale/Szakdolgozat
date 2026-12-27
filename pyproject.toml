@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "initial-edf-parsing"
+version = "0.1.0"
+description = "Polysomnography sleep spindle, infraslow, spectral, and ECG/HRV coupling pipeline"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "pandas",
+    "pyedflib",
+    "yasa",
+    "neurokit2",
+    "matplotlib",
+    "pillow",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["initial_edf_parsing*"]

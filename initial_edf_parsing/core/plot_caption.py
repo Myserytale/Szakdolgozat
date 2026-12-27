@@ -7,14 +7,16 @@ from typing import Sequence
 import matplotlib
 from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-FIGURES_DIR = PROJECT_ROOT / "outputs" / "figures"
-PSD_FIG_DIR = FIGURES_DIR / "psd"
-NIGHT_EVOL_FIG_DIR = FIGURES_DIR / "night_evolution"
-SPINDLES_FIG_DIR = FIGURES_DIR / "spindles"
-INFRASLOW_FIG_DIR = FIGURES_DIR / "infraslow"
-ECG_FIG_DIR = FIGURES_DIR / "ecg"
-COUPLING_FIG_DIR = FIGURES_DIR / "coupling"
+from initial_edf_parsing.core.paths import (
+    COUPLING_FIG_DIR,
+    ECG_FIG_DIR,
+    FIGURES_DIR,
+    INFRASLOW_FIG_DIR,
+    NIGHT_EVOL_FIG_DIR,
+    PROJECT_ROOT,
+    PSD_FIG_DIR,
+    SPINDLES_FIG_DIR,
+)
 
 _TTF_DIR = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
 _META_KEY = "szakdolg_orig_height"

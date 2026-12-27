@@ -5,6 +5,7 @@
 !.gitignore
 !README.md
 !PLOTS.md
+!pyproject.toml
 !requirements.txt
 !analysis/
 !initial_edf_parsing/

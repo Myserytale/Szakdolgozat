@@ -10,6 +10,8 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from matplotlib.ticker import FuncFormatter
 
+from initial_edf_parsing.core.paths import COUPLING_DATASET_DIR, COUPLING_FIG_DIR
+
 STAGE = 2
 N_BINS = 12
 N_SURROGATES = 200
@@ -304,9 +306,9 @@ def plot_slow_ecg_phase_figure1(
 
 
 if __name__ == "__main__":
-    n2 = load_n2_phase_table(Path("outputs/coupling_dataset/timeseries_1s.csv"))
+    n2 = load_n2_phase_table(COUPLING_DATASET_DIR / "timeseries_1s.csv")
     iso = compute_band_phase_summary(n2, "infraslow_phase_rad", "dhr_bout", min_shift_s=60)
     ulf = compute_band_phase_summary(n2, "ulf_phase_rad", "dhr_rec", min_shift_s=600)
     plot_slow_ecg_phase_figure1(
-        iso, ulf, Path("outputs/figures/coupling/ecg_phase_spindle_coupling_main.png")
+        iso, ulf, COUPLING_FIG_DIR / "ecg_phase_spindle_coupling_main.png"
     )

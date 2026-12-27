@@ -1,6 +1,5 @@
 """ECG-Derived Respiration (Zero bpm Used): Spindle Phase-Locking & Slow-Wave Coupling Across 14 EDFs."""
 
-from pathlib import Path
 import sys
 
 import matplotlib
@@ -13,10 +12,8 @@ import numpy as np
 import pandas as pd
 from scipy.stats import pearsonr
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
+from initial_edf_parsing.core.paths import REPORTS_DIR
+from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, savefig_with_caption
 from initial_edf_parsing.ecg.ecg import (
     AASM_STAGE_ORDER,
     BAND_COLORS,
@@ -24,14 +21,13 @@ from initial_edf_parsing.ecg.ecg import (
     SUBJECT_COLORS,
     compute_edr_spindle_and_swa,
 )
-from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, savefig_with_caption
 
 DEMO_STEM = "BB0008_SP2"
 DEMO_WINDOW_S = (5880.0, 5902.0)
 FS_GRID = 8.0
 OUT_PHASE_PATH = OUT_FIG_DIR / "ecg_edr_spindle_phase.png"
 OUT_SWA_PATH = OUT_FIG_DIR / "ecg_edr_swa_coupling.png"
-OUT_CSV_PATH = PROJECT_ROOT / "outputs" / "reports" / "ecg_edr_spindle_slowwave_summary.csv"
+OUT_CSV_PATH = REPORTS_DIR / "ecg_edr_spindle_slowwave_summary.csv"
 
 
 def _partial_corr(x: np.ndarray, y: np.ndarray, cov: np.ndarray) -> tuple[float, float, np.ndarray, np.ndarray]:

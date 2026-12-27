@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import sys
 from pathlib import Path
 
 import matplotlib
@@ -11,11 +10,7 @@ import numpy as np
 import pandas as pd
 from scipy.signal import find_peaks
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from initial_edf_parsing.core.reading_working import PROJECT_ROOT as CORE_ROOT
+from initial_edf_parsing.core.paths import COUPLING_DATASET_DIR, COUPLING_FIG_DIR
 from initial_edf_parsing.coupling.peri_spindle_hr import (
     DEFAULT_CHANNEL,
     TOP_K_SIGMA_PEAKS,
@@ -23,8 +18,7 @@ from initial_edf_parsing.coupling.peri_spindle_hr import (
     select_zoom_n2_window,
 )
 
-COUPLING_DATASET_DIR = CORE_ROOT / "outputs" / "coupling_dataset"
-OUTPUT_DIR = CORE_ROOT / "outputs" / "figures" / "coupling" / "per_recording"
+OUTPUT_DIR = COUPLING_FIG_DIR / "per_recording"
 
 if __name__ == "__main__":
     matplotlib.use("Agg")

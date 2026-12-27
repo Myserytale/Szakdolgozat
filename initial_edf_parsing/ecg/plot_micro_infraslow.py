@@ -1,6 +1,5 @@
 """Infraslow Cardiac Rhythm & Parietal Sigma Synchronization Across All 14 EDFs."""
 
-from pathlib import Path
 import sys
 
 import matplotlib
@@ -10,10 +9,6 @@ if "--show" not in sys.argv:
 
 import matplotlib.pyplot as plt
 import numpy as np
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
 from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, savefig_with_caption
 from initial_edf_parsing.ecg.ecg import BAND_COLORS, OUT_FIG_DIR, compute_micro_and_infraslow

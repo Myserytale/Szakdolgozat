@@ -11,10 +11,6 @@ if "--show" not in sys.argv:
 import matplotlib.pyplot as plt
 import numpy as np
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
 from initial_edf_parsing.core.plot_caption import savefig_with_caption, windowed_xcorr_caption
 from initial_edf_parsing.core.reading_working import (
     BED_WAKE_CSV, HYPART_DIR, STAGE_TO_HYP_Y, edf_files, load_bed_wake_windows, load_ecg, load_hypart, plot_hypnogram_step,

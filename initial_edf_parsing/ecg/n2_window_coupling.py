@@ -2,12 +2,7 @@
 
 import argparse
 import re
-import sys
 from pathlib import Path
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
 import matplotlib
 import numpy as np
@@ -19,20 +14,22 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 import analysis.ecg_analysis_json_splitting as ecg_pipeline
+from initial_edf_parsing.core.constants import ECG_CHANNEL, SUBJECT_COLORS
+from initial_edf_parsing.core.paths import (
+    DATA_DIR,
+    DEFAULT_ECG_ANALYSIS_CONFIG as DEFAULT_CONFIG,
+    ECG_CSV_DIR,
+    ECG_FIG_DIR,
+    REPORTS_DIR,
+    SPINDLES_CSV_DIR as SPINDLE_DIR,
+)
 from initial_edf_parsing.core.plot_caption import n2_window_caption, savefig_with_caption
 from initial_edf_parsing.core.reading_working import (
-    DATA_DIR,
-    ECG_CHANNEL,
     contiguous_runs,
     edf_files,
     load_recording,
     read_edf,
 )
-
-DEFAULT_CONFIG = PROJECT_ROOT / "analysis" / "ecg_analysis_20min.json"
-SPINDLE_DIR = PROJECT_ROOT / "outputs" / "spindles_csv"
-
-SUBJECT_COLORS = {"BB0008": "#1f77b4", "BB0009": "#d62728"}
 PAIRINGS = (
     ("fast_density_per_min", "log10_hf_power", "Fast spindle density vs. log10 HF-HRV"),
     ("slow_density_per_min", "log10_hf_power", "Slow spindle density vs. log10 HF-HRV"),
@@ -362,16 +359,10 @@ def main() -> None:
         if args.window_sec is not None
         else "n2_segment_coupling"
     )
-    csv_path = PROJECT_ROOT / "outputs" / "ecg_csv" / f"{output_stem}.csv"
-    by_night_path = (
-        PROJECT_ROOT / "outputs" / "reports" / f"{output_stem}_by_night.csv"
-    )
-    by_subject_path = (
-        PROJECT_ROOT / "outputs" / "reports" / f"{output_stem}_by_subject.csv"
-    )
-    plot_path = (
-        PROJECT_ROOT / "outputs" / "figures" / "ecg" / f"{output_stem}.png"
-    )
+    csv_path = ECG_CSV_DIR / f"{output_stem}.csv"
+    by_night_path = REPORTS_DIR / f"{output_stem}_by_night.csv"
+    by_subject_path = REPORTS_DIR / f"{output_stem}_by_subject.csv"
+    plot_path = ECG_FIG_DIR / f"{output_stem}.png"
 
     if args.plot_only:
         if not by_night_path.is_file():

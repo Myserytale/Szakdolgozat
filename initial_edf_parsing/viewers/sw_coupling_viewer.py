@@ -20,10 +20,6 @@ import pandas as pd
 from scipy.signal import butter, hilbert, sosfiltfilt
 import yasa
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
 from initial_edf_parsing.core.reading_working import (
     DATA_DIR,
     STAGE_NAMES,

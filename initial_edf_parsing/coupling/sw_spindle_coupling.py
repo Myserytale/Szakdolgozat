@@ -5,17 +5,14 @@ from __future__ import annotations
 from concurrent.futures import ProcessPoolExecutor
 import os
 from pathlib import Path
-import sys
 
 import numpy as np
 import pyedflib
 from scipy.signal import butter, hilbert, sosfiltfilt
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from initial_edf_parsing.core.reading_working import DATA_DIR, edf_files, load_recording
+from initial_edf_parsing.core.constants import FAST_COLOR, SLOW_COLOR
+from initial_edf_parsing.core.paths import DATA_DIR, PROJECT_ROOT
+from initial_edf_parsing.core.reading_working import edf_files, load_recording
 from initial_edf_parsing.psd.export_slow_waves_csv import detect_yasa_slow_waves
 
 HALF_SEC = 1.5
@@ -98,7 +95,6 @@ from initial_edf_parsing.core.plot_caption import (
     PLOT_CAPTIONS,
     savefig_with_caption,
 )
-from initial_edf_parsing.core.spindle_beatmap import FAST_COLOR, SLOW_COLOR
 
 
 def plot_coupling(channel: str = "C3", stages: tuple[int, ...] = (2, 3, 4), show: bool = False) -> Path:

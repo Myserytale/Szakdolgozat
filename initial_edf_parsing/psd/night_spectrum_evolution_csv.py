@@ -25,10 +25,6 @@ from matplotlib.widgets import Button
 import numpy as np
 import pandas as pd
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
 from initial_edf_parsing.core.plot_caption import NIGHT_EVOL_FIG_DIR, csv_evolution_caption, savefig_with_caption
 from initial_edf_parsing.core.reading_working import (
     BED_WAKE_CSV,

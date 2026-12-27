@@ -5,54 +5,23 @@ import neurokit2 as nk
 import numpy as np
 import pyedflib
 
-# Base directories (resolves relative to Szakdolg root or default path)
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = PROJECT_ROOT / "Guildford"
-HYPART_DIR = DATA_DIR / "hypart"
-BED_WAKE_CSV = DATA_DIR / "Bed-Wake_times_25MAY2010_final.csv"
+from initial_edf_parsing.core.constants import (
+    ECG_CHANNEL,
+    EEG_CHANNELS,
+    HYP_Y_LABELS,
+    STAGE_COLORS,
+    STAGE_NAMES,
+    STAGE_SHORT,
+    STAGE_TO_HYP_Y,
+)
+from initial_edf_parsing.core.paths import (
+    BED_WAKE_CSV,
+    DATA_DIR,
+    HYPART_DIR,
+    PROJECT_ROOT,
+)
 
 edf_files = sorted(DATA_DIR.glob("*.edf"))
-
-ECG_CHANNEL = "ECG1 ECG2"
-
-STAGE_NAMES = {
-    0: "REM",
-    1: "N1",
-    2: "N2",
-    3: "N3",
-    4: "N4",
-    5: "Wake",
-    6: "Movement",
-    9: "Unscored",
-}
-STAGE_SHORT = {5: "W", 0: "REM", 1: "N1", 2: "N2", 3: "N3", 4: "N4"}
-STAGE_TO_HYP_Y = {5: 0.0, 0: 1.0, 1: 2.0, 2: 3.0, 3: 4.0, 4: 5.0}
-HYP_Y_LABELS = ["W", "REM", "N1", "N2", "N3", "N4"]
-STAGE_COLORS = {
-    5: "#ff7f0e",
-    0: "#9467bd",
-    1: "#bcbd22",
-    2: "#1f77b4",
-    3: "#2ca02c",
-    4: "#d62728",
-    9: "#7f7f7f",
-}
-
-# All 12 scalp EEG derivations present across the Guildford dataset
-EEG_CHANNELS = [
-    "Fp1",
-    "Fp2",
-    "F3",
-    "F4",
-    "C3",
-    "C4",
-    "T3",
-    "T4",
-    "P3",
-    "P4",
-    "O1",
-    "O2",
-]
 
 
 def decode_rle(values: np.ndarray, durations: np.ndarray) -> np.ndarray:

@@ -11,14 +11,10 @@ import numpy as np
 import pandas as pd
 from scipy.signal import find_peaks
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from initial_edf_parsing.core.reading_working import PROJECT_ROOT as CORE_ROOT
-
-COUPLING_DATASET_DIR = CORE_ROOT / "outputs" / "coupling_dataset"
-FIGURES_DIR = CORE_ROOT / "outputs" / "figures" / "coupling"
+from initial_edf_parsing.core.paths import (
+    COUPLING_DATASET_DIR,
+    COUPLING_FIG_DIR as FIGURES_DIR,
+)
 
 STAGE = 2
 DEFAULT_RECORDING = "BB0008_SP6"

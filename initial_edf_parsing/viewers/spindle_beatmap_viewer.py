@@ -2,7 +2,6 @@
 
 import argparse
 from pathlib import Path
-import sys
 
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
@@ -10,10 +9,7 @@ from matplotlib.ticker import MaxNLocator
 from matplotlib.widgets import Button
 import numpy as np
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
+from initial_edf_parsing.core.paths import SPINDLE_BEATMAP_EVENTS_DIR as EVENT_CACHE_DIR
 from initial_edf_parsing.core.spindle_beatmap import (
     FAST_COLOR,
     SLOW_COLOR,
@@ -29,7 +25,6 @@ CHANNEL_TITLES = {
     "C4": "Central C4−A1",
     "P3": "Parietal P3−A2",
 }
-EVENT_CACHE_DIR = PROJECT_ROOT / "outputs" / "spindle_beatmap_events"
 F_MIN, F_MAX = 10.75, 16.25
 HIST_BIN_HZ = 0.25
 

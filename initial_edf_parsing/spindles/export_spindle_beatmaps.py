@@ -4,7 +4,6 @@ from concurrent.futures import ProcessPoolExecutor
 import os
 from pathlib import Path
 import argparse
-import sys
 
 import matplotlib
 import matplotlib.pyplot as plt
@@ -14,13 +13,14 @@ import numpy as np
 
 matplotlib.use("Agg")
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
+from initial_edf_parsing.core.paths import (
+    DATA_DIR,
+    PROJECT_ROOT,
+    SPINDLE_BEATMAPS_FIG_DIR as OUTPUT_DIR,
+    SPINDLE_BEATMAP_EVENTS_DIR as EVENT_CACHE_DIR,
+)
 from initial_edf_parsing.core.plot_caption import savefig_with_caption
 from initial_edf_parsing.core.reading_working import (
-    DATA_DIR,
     edf_files,
     get_sleep_window_sec,
     load_multichannel_recording,
@@ -45,8 +45,6 @@ STAGES = (2, 3, 4)
 FREQ_SP = (11, 16)
 F_MIN, F_MAX = 10.75, 16.25
 HIST_BIN_HZ = 0.25
-OUTPUT_DIR = PROJECT_ROOT / "outputs" / "figures" / "spindle_beatmaps"
-EVENT_CACHE_DIR = PROJECT_ROOT / "outputs" / "spindle_beatmap_events"
 CAPTION = (
     "Figure Legend — Frontal, Central, and Parietal YASA (11–16 Hz) Sleep-Spindle Event Rasters",
     (

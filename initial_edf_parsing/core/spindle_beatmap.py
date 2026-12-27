@@ -3,9 +3,8 @@
 import matplotlib.pyplot as plt
 import numpy as np
 
-SLOW_COLOR = "#2563eb"
-FAST_COLOR = "#ea580c"
-REF_CUTOFF_HZ = 13.0
+from initial_edf_parsing.core.constants import FAST_COLOR, REF_CUTOFF_HZ, SLOW_COLOR
+
 DEFAULT_F_MIN = 10.75
 DEFAULT_F_MAX = 16.25
 

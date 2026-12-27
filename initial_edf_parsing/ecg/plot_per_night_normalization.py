@@ -1,6 +1,5 @@
 """Per-Night Reference Unmasks the Cardiac Signature of Sleep Stages (34 Subjects, 230 Nights)."""
 
-from pathlib import Path
 import sys
 
 import matplotlib
@@ -15,12 +14,8 @@ import numpy as np
 import pandas as pd
 from scipy.stats import f_oneway, spearmanr
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
+from initial_edf_parsing.core.paths import REPORTS_DIR
 from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, savefig_with_caption
-from initial_edf_parsing.core.reading_working import PROJECT_ROOT as CORE_ROOT
 from initial_edf_parsing.ecg.ecg import (
     AASM_STAGE_ORDER,
     NORM_METRICS,
@@ -29,7 +24,7 @@ from initial_edf_parsing.ecg.ecg import (
 )
 
 OUT_FIG_PATH = OUT_FIG_DIR / "ecg_hypnogram_per_night_normalization.png"
-OUT_CSV_PATH = CORE_ROOT / "outputs" / "reports" / "ecg_per_night_normalization_summary.csv"
+OUT_CSV_PATH = REPORTS_DIR / "ecg_per_night_normalization_summary.csv"
 
 
 def compute_anova_eta2(df: pd.DataFrame, col: str) -> tuple[float, float]:

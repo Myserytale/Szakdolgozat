@@ -8,16 +8,11 @@ over HTTP.
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 import json
 from pathlib import Path
-import sys
 from urllib.parse import parse_qs, urlparse
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
+from initial_edf_parsing.core.paths import REPORTS_DIR as _reports_dir
 from initial_edf_parsing.spindles.spindle_eval import run_full_modular_comparison
 
-_reports_dir = Path(__file__).resolve().parents[2] / "outputs" / "reports"
 REPORT_PATH = (
     (_reports_dir / "spindle_comparison_report.json")
     if _reports_dir.exists()

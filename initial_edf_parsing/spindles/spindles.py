@@ -13,20 +13,17 @@ Contains clean implementations of:
 
 import csv
 from pathlib import Path
-import sys
 import numpy as np
 from scipy.signal import butter, hilbert, sosfiltfilt
 import yasa
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from initial_edf_parsing.core.reading_working import STAGE_NAMES, contiguous_runs
+from initial_edf_parsing.core.constants import STAGE_NAMES
+from initial_edf_parsing.core.paths import SPINDLES_CSV_DIR as _DEFAULT_SPINDLES_CSV_DIR
+from initial_edf_parsing.core.reading_working import contiguous_runs
 
 SPINDLES_CSV_DIR = (
-    PROJECT_ROOT / "outputs" / "spindles_csv"
-    if (PROJECT_ROOT / "outputs" / "spindles_csv").exists()
+    _DEFAULT_SPINDLES_CSV_DIR
+    if _DEFAULT_SPINDLES_CSV_DIR.exists()
     else Path(__file__).resolve().parent / "spindles_csv"
 )
 

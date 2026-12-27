@@ -24,10 +24,7 @@ from scipy.signal import butter, hilbert, sosfiltfilt
 from scipy.stats import pearsonr
 import yasa
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
+from initial_edf_parsing.core.paths import REPORTS_DIR
 from initial_edf_parsing.core.plot_caption import (
     PLOT_CAPTIONS,
     SPINDLES_FIG_DIR,
@@ -762,7 +759,7 @@ if __name__ == "__main__":
         )
     print("=" * 78)
 
-    reports_dir = PROJECT_ROOT / "outputs" / "reports"
+    reports_dir = REPORTS_DIR
     out_path = (reports_dir / "spindle_comparison_report.json") if reports_dir.exists() else (Path(__file__).resolve().parent / "spindle_comparison_report.json")
     with open(out_path, "w") as fp:
         json.dump(report, fp, indent=2)

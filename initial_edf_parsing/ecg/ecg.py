@@ -1,7 +1,6 @@
 """ECG tachogram, HRV-segment alignment, EDR, and spindle/slow-wave coupling."""
 
 from pathlib import Path
-import sys
 import warnings
 
 import neurokit2 as nk
@@ -12,46 +11,40 @@ from scipy.interpolate import interp1d
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import butter, detrend, hilbert, sosfiltfilt, welch
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from initial_edf_parsing.core.plot_caption import ECG_FIG_DIR
-from initial_edf_parsing.core.reading_working import (
-    BED_WAKE_CSV,
-    HYPART_DIR,
+from initial_edf_parsing.core.constants import (
+    AASM_STAGE_MAP,
+    AASM_STAGE_ORDER,
+    BAND_COLORS,
+    FAST_COLOR,
+    REF_CUTOFF_HZ,
+    SLOW_COLOR,
     STAGE_SHORT,
+    SUBJECT_COLORS,
+)
+from initial_edf_parsing.core.paths import (
+    BED_WAKE_CSV,
+    ECG_BEATS_CSV_DIR,
+    ECG_FIG_DIR,
+    ECG_HYP_34_CSV,
+    ECG_HYP_CSV,
+    HYPART_DIR,
+    PROJECT_ROOT,
+    SLOW_WAVES_CSV_DIR,
+    SPINDLES_CSV_DIR,
+)
+from initial_edf_parsing.core.reading_working import (
     contiguous_runs,
     load_bed_wake_windows,
     load_hypart,
     load_recording,
 )
-from initial_edf_parsing.core.spindle_beatmap import (
-    FAST_COLOR,
-    REF_CUTOFF_HZ,
-    SLOW_COLOR,
-)
 
 # ---------------------------------------------------------------------------
-# Paths & constants
+# Paths & constants (re-exported for compatibility)
 # ---------------------------------------------------------------------------
-ECG_BEATS_CSV_DIR = PROJECT_ROOT / "outputs" / "ecg_beats_csv"
-ECG_HYP_CSV = (
-    PROJECT_ROOT / "outputs" / "ecg_csv" / "ecg_analysis_hypno_only_0b_kubios_like.csv"
-)
-ECG_HYP_34_CSV = (
-    PROJECT_ROOT
-    / "outputs"
-    / "ecg_csv"
-    / "ecg_analysis_hypno_only_0b_kubios_like_34.csv"
-)
-SLOW_WAVES_CSV_DIR = PROJECT_ROOT / "outputs" / "slow_waves_csv"
-SPINDLES_CSV_DIR = PROJECT_ROOT / "outputs" / "spindles_csv"
 OUT_FIG_DIR = ECG_FIG_DIR
 
 STAGE_MAP = STAGE_SHORT
-AASM_STAGE_MAP = {5: "W", 1: "N1", 0: "REM", 2: "N2", 3: "SWS"}
-AASM_STAGE_ORDER = ("W", "N1", "REM", "N2", "SWS")
 NORM_METRICS = (
     "mean_hr_bpm",
     "sdnn_ms",
@@ -61,9 +54,7 @@ NORM_METRICS = (
     "log10_lf_hf",
     "sample_entropy",
 )
-SUBJECT_COLORS = {"BB0008": "#1f77b4", "BB0009": "#d62728"}
 FAST_CUTOFF_HZ = REF_CUTOFF_HZ
-BAND_COLORS = {"fast": FAST_COLOR, "slow": SLOW_COLOR}
 
 
 # ---------------------------------------------------------------------------

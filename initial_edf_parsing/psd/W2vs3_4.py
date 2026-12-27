@@ -1,4 +1,3 @@
-from pathlib import Path
 import sys
 import matplotlib
 
@@ -8,10 +7,6 @@ if "--show" not in sys.argv:
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.signal import welch
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
 from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, PSD_FIG_DIR, savefig_with_caption
 from initial_edf_parsing.core.reading_working import load_recording

@@ -8,15 +8,10 @@ overlay (`--compare-custom` or press `C` / `1` / `2`).
 
 import argparse
 from pathlib import Path
-import sys
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Button
 import numpy as np
 from scipy.signal import butter, hilbert, sosfiltfilt
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
 from initial_edf_parsing.core.reading_working import (
     HYP_Y_LABELS,
@@ -29,8 +24,14 @@ from initial_edf_parsing.core.reading_working import (
     load_ecg,
     load_recording,
 )
-from initial_edf_parsing.core.spindle_beatmap import FAST_COLOR, REF_CUTOFF_HZ, SLOW_COLOR
-from initial_edf_parsing.spindles.export_spindles_csv import export_spindles_for_recording
+from initial_edf_parsing.core.spindle_beatmap import (
+    FAST_COLOR,
+    REF_CUTOFF_HZ,
+    SLOW_COLOR,
+)
+from initial_edf_parsing.spindles.export_spindles_csv import (
+    export_spindles_for_recording,
+)
 from initial_edf_parsing.spindles.spindles import (
     SPINDLES_CSV_DIR,
     detect_custom_spindles,
@@ -42,17 +43,25 @@ from initial_edf_parsing.spindles.spindles import (
 
 def _resolve_rec_index(edf_names: list[str], target: str | None) -> int:
     if target is None:
-        return edf_names.index("BB0008_SP3.edf") if "BB0008_SP3.edf" in edf_names else 0
+        return edf_names.index("BB0008_SP2.edf") if "BB0008_SP2.edf" in edf_names else 0
     for i, name in enumerate(edf_names):
         if target == name or target == Path(name).stem:
             return i
-    raise ValueError(f"Recording {target!r} not found. Available: {', '.join(edf_names)}")
+    raise ValueError(
+        f"Recording {target!r} not found. Available: {', '.join(edf_names)}"
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Interactive 30 s PSG epoch & spindle viewer.")
-    parser.add_argument("--recording", help="Initial EDF filename or stem (default: BB0008_SP3).")
-    parser.add_argument("--channel", default="C3", help="EEG channel to display (default: C3).")
+    parser = argparse.ArgumentParser(
+        description="Interactive 30 s PSG epoch & spindle viewer."
+    )
+    parser.add_argument(
+        "--recording", help="Initial EDF filename or stem (default: BB0008_SP3)."
+    )
+    parser.add_argument(
+        "--channel", default="C3", help="EEG channel to display (default: C3)."
+    )
     parser.add_argument(
         "--compare-custom",
         action="store_true",
@@ -104,7 +113,10 @@ def main() -> None:
     }
 
     def ensure_custom_spindles() -> None:
-        if state["custom_spindles"] is not None and state["bridged_spindles"] is not None:
+        if (
+            state["custom_spindles"] is not None
+            and state["bridged_spindles"] is not None
+        ):
             return
         env = state["envelope"]
         is_n2 = state["is_n2"]
@@ -128,7 +140,9 @@ def main() -> None:
 
         ecg_data = load_ecg(edf_name)
         if ecg_data["fs"] != fs:
-            raise ValueError(f"Sampling rate mismatch for {edf_name}: EEG={fs} vs EKG={ecg_data['fs']}")
+            raise ValueError(
+                f"Sampling rate mismatch for {edf_name}: EEG={fs} vs EKG={ecg_data['fs']}"
+            )
 
         sos = butter(4, (11, 16), btype="bandpass", fs=fs, output="sos")
         sigma = sosfiltfilt(sos, signal)
@@ -186,13 +200,24 @@ def main() -> None:
     )
     plt.subplots_adjust(bottom=0.15, top=0.95, hspace=0.35)
 
-    artists = {"highlights": [], "hyp_cursor": None, "eeg_line": None, "sig_line": None,
-               "env_line": None, "ecg_line": None, "rpeak_line": None,
-               "art_span_col": None, "art_bar_col": None, "thresh_lines": []}
+    artists = {
+        "highlights": [],
+        "hyp_cursor": None,
+        "eeg_line": None,
+        "sig_line": None,
+        "env_line": None,
+        "ecg_line": None,
+        "rpeak_line": None,
+        "art_span_col": None,
+        "art_bar_col": None,
+        "thresh_lines": [],
+    }
 
     def update_hyp_title() -> None:
         y_act = len(active_yasa())
-        mode_tag = f">={min_channels_threshold} Ch" if state["filter_min_ch"] else "All 1+ Ch"
+        mode_tag = (
+            f">={min_channels_threshold} Ch" if state["filter_min_ch"] else "All 1+ Ch"
+        )
         ax_hyp.set_title(
             f"Full-Night Hypnogram — {state['edf_name']} [YASA CSV ({mode_tag}): {y_act}/{len(state['yasa_spindles'])}]",
             fontsize=9.5,
@@ -202,16 +227,24 @@ def main() -> None:
     def sync_thresh_lines() -> None:
         while artists["thresh_lines"]:
             artists["thresh_lines"].pop().remove()
-        if (state["show_custom"] or state["show_bridged"]) and state["sigma_thresh"] is not None:
+        if (state["show_custom"] or state["show_bridged"]) and state[
+            "sigma_thresh"
+        ] is not None:
             artists["thresh_lines"].append(
                 ax_sig.axhline(
-                    state["sigma_thresh"], color="#d62728", ls="--", lw=1.0,
+                    state["sigma_thresh"],
+                    color="#d62728",
+                    ls="--",
+                    lw=1.0,
                     label=f"Base 1.5 SD ({state['sigma_thresh']:.1f} µV)",
                 )
             )
             artists["thresh_lines"].append(
                 ax_sig.axhline(
-                    state["sigma_high_thresh"], color="#2ca02c", ls=":", lw=1.1,
+                    state["sigma_high_thresh"],
+                    color="#2ca02c",
+                    ls=":",
+                    lw=1.1,
                     label=f"Peak 2.0 SD ({state['sigma_high_thresh']:.1f} µV)",
                 )
             )
@@ -225,13 +258,25 @@ def main() -> None:
         n_epochs = state["n_epochs"]
         epoch_len = state["epoch_len"]
         hyp_codes = state["hypnogram"][: n_epochs * epoch_len : epoch_len]
-        hyp_y = np.array([STAGE_TO_HYP_Y.get(int(c), np.nan) for c in hyp_codes], dtype=float)
+        hyp_y = np.array(
+            [STAGE_TO_HYP_Y.get(int(c), np.nan) for c in hyp_codes], dtype=float
+        )
 
         art_span = ax_hyp.broken_barh(
-            state["art_intervals"], (-1.5, 7.0), facecolors="#ff4d4d", edgecolors="none", alpha=0.16, zorder=0
+            state["art_intervals"],
+            (-1.5, 7.0),
+            facecolors="#ff4d4d",
+            edgecolors="none",
+            alpha=0.16,
+            zorder=0,
         )
         art_bar = ax_hyp.broken_barh(
-            state["art_intervals"], (-1.35, 0.7), facecolors="#d62728", edgecolors="none", alpha=0.85, zorder=1,
+            state["art_intervals"],
+            (-1.35, 0.7),
+            facecolors="#d62728",
+            edgecolors="none",
+            alpha=0.85,
+            zorder=1,
             label=f"Artifact ({state['n_art_epochs']}/{n_epochs} ep, {state['art_pct']:.1f}%)",
         )
         art_span.set_visible(state["show_artifacts"])
@@ -239,7 +284,15 @@ def main() -> None:
         artists["art_span_col"] = art_span
         artists["art_bar_col"] = art_bar
 
-        ax_hyp.step(np.arange(n_epochs), hyp_y, where="post", color="#222222", lw=1.0, zorder=2, label="Sleep Stage")
+        ax_hyp.step(
+            np.arange(n_epochs),
+            hyp_y,
+            where="post",
+            color="#222222",
+            lw=1.0,
+            zorder=2,
+            label="Sleep Stage",
+        )
         ax_hyp.set_yticks([-1, 0, 1, 2, 3, 4, 5])
         ax_hyp.set_yticklabels(["Art", *HYP_Y_LABELS], fontsize=8)
         ax_hyp.set_ylim(-1.5, 5.5)
@@ -248,24 +301,48 @@ def main() -> None:
         update_hyp_title()
         ax_hyp.grid(True, ls="--", alpha=0.3)
         ax_hyp.legend(loc="upper right", fontsize=8, framealpha=0.9)
-        artists["hyp_cursor"] = ax_hyp.axvline(state["epoch"], color="#0066cc", lw=2.0, zorder=5)
+        artists["hyp_cursor"] = ax_hyp.axvline(
+            state["epoch"], color="#0066cc", lw=2.0, zorder=5
+        )
 
         t = state["t"]
-        (artists["eeg_line"],) = ax_eeg.plot(t, state["signal"][:epoch_len], lw=0.8, label=f"{channel} EEG")
+        (artists["eeg_line"],) = ax_eeg.plot(
+            t, state["signal"][:epoch_len], lw=0.8, label=f"{channel} EEG"
+        )
         ax_eeg.set_xlim(0, epoch_sec)
         ax_eeg.set_ylabel("EEG (µV)")
         ax_eeg.grid(True, ls="--", alpha=0.35)
 
-        (artists["sig_line"],) = ax_sig.plot(t, state["sigma"][:epoch_len], color="#555555", lw=0.7, label="Sigma (11–16 Hz)")
-        (artists["env_line"],) = ax_sig.plot(t, state["envelope"][:epoch_len], color="#d62728", lw=1.2, label="Hilbert Envelope")
+        (artists["sig_line"],) = ax_sig.plot(
+            t,
+            state["sigma"][:epoch_len],
+            color="#555555",
+            lw=0.7,
+            label="Sigma (11–16 Hz)",
+        )
+        (artists["env_line"],) = ax_sig.plot(
+            t,
+            state["envelope"][:epoch_len],
+            color="#d62728",
+            lw=1.2,
+            label="Hilbert Envelope",
+        )
         ax_sig.set_xlim(0, epoch_sec)
         ax_sig.set_ylim(-35, 35)
         ax_sig.set_ylabel("Sigma (µV)")
         ax_sig.grid(True, ls="--", alpha=0.35)
         sync_thresh_lines()
 
-        (artists["ecg_line"],) = ax_ecg.plot(t, state["ecg_clean"][:epoch_len], color="#00796b", lw=0.8, label="EKG (0.5–40 Hz)")
-        (artists["rpeak_line"],) = ax_ecg.plot([], [], "o", color="#d62728", ms=4.0, label="R-peaks")
+        (artists["ecg_line"],) = ax_ecg.plot(
+            t,
+            state["ecg_clean"][:epoch_len],
+            color="#00796b",
+            lw=0.8,
+            label="EKG (0.5–40 Hz)",
+        )
+        (artists["rpeak_line"],) = ax_ecg.plot(
+            [], [], "o", color="#d62728", ms=4.0, label="R-peaks"
+        )
         ax_ecg.set_xlim(0, epoch_sec)
         ax_ecg.set_ylim(-state["ecg_y_lim"], state["ecg_y_lim"])
         ax_ecg.set_xlabel(
@@ -291,10 +368,21 @@ def main() -> None:
                     is_slow = sp["freq"] < REF_CUTOFF_HZ
                     face = "#dbeafe" if is_slow else "#ffedd5"
                     edge = SLOW_COLOR if is_slow else FAST_COLOR
-                    lbl = f"Slow YASA (<{REF_CUTOFF_HZ:g} Hz)" if is_slow else f"Fast YASA (≥{REF_CUTOFF_HZ:g} Hz)"
+                    lbl = (
+                        f"Slow YASA (<{REF_CUTOFF_HZ:g} Hz)"
+                        if is_slow
+                        else f"Fast YASA (≥{REF_CUTOFF_HZ:g} Hz)"
+                    )
                 for ax in (ax_eeg, ax_sig):
                     artists["highlights"].append(
-                        ax.axvspan(s_t, e_t, facecolor=face, edgecolor=edge, alpha=0.38, label=lbl if ax is ax_eeg else "")
+                        ax.axvspan(
+                            s_t,
+                            e_t,
+                            facecolor=face,
+                            edgecolor=edge,
+                            alpha=0.38,
+                            label=lbl if ax is ax_eeg else "",
+                        )
                     )
                 n_ch = int(sp.get("n_channels", 1))
                 header = tag if compare_mode else f"YASA ({n_ch}ch)"
@@ -307,7 +395,12 @@ def main() -> None:
                         va="center",
                         fontsize=7.4,
                         fontweight="bold",
-                        bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor=edge, alpha=0.9),
+                        bbox=dict(
+                            boxstyle="round,pad=0.18",
+                            facecolor="white",
+                            edgecolor=edge,
+                            alpha=0.9,
+                        ),
                     )
                 )
         return count
@@ -341,13 +434,22 @@ def main() -> None:
 
         ecg_stats = compute_epoch_ecg_stats(state["ecg_rpeaks"], start, end, fs)
         if state["show_rpeaks"] and len(ecg_stats["rpeaks"]) > 0:
-            artists["rpeak_line"].set_data((ecg_stats["rpeaks"] - start) / fs, state["ecg_clean"][ecg_stats["rpeaks"]])
+            artists["rpeak_line"].set_data(
+                (ecg_stats["rpeaks"] - start) / fs,
+                state["ecg_clean"][ecg_stats["rpeaks"]],
+            )
         else:
             artists["rpeak_line"].set_data([], [])
-        hr_str = f"{ecg_stats['hr_bpm']:.1f} bpm" if not np.isnan(ecg_stats["hr_bpm"]) else "-- bpm"
+        hr_str = (
+            f"{ecg_stats['hr_bpm']:.1f} bpm"
+            if not np.isnan(ecg_stats["hr_bpm"])
+            else "-- bpm"
+        )
         artists["ecg_line"].set_label(f"EKG (0.5–40 Hz, ±{ecg_y_lim:.2f} mV)")
         artists["rpeak_line"].set_label(
-            f"R-peaks ({ecg_stats['n_beats']} beats, {hr_str})" if state["show_rpeaks"] else "R-peaks (OFF)"
+            f"R-peaks ({ecg_stats['n_beats']} beats, {hr_str})"
+            if state["show_rpeaks"]
+            else "R-peaks (OFF)"
         )
         ax_ecg.legend(loc="upper right", fontsize=8, ncol=2)
 
@@ -355,17 +457,33 @@ def main() -> None:
         if state["show_artifacts"] and np.any(art_ep):
             for a_s, a_e in contiguous_runs(art_ep):
                 artists["highlights"].append(
-                    ax_eeg.axvspan(a_s / fs, a_e / fs, color="red", alpha=0.15, label="Artifact")
+                    ax_eeg.axvspan(
+                        a_s / fs, a_e / fs, color="red", alpha=0.15, label="Artifact"
+                    )
                 )
 
         compare_mode = state["show_custom"] or state["show_bridged"]
         c_cnt = (
-            draw_spindle_spans(state["custom_spindles"], start, end, y_lim * 0.82, "Custom", fixed_colors=("#ffe0b2", "#ea580c"))
+            draw_spindle_spans(
+                state["custom_spindles"],
+                start,
+                end,
+                y_lim * 0.82,
+                "Custom",
+                fixed_colors=("#ffe0b2", "#ea580c"),
+            )
             if state["show_custom"] and state["custom_spindles"] is not None
             else 0
         )
         b_cnt = (
-            draw_spindle_spans(state["bridged_spindles"], start, end, y_lim * 0.56, "Bridged", fixed_colors=("#c8f7c5", "#2ca02c"))
+            draw_spindle_spans(
+                state["bridged_spindles"],
+                start,
+                end,
+                y_lim * 0.56,
+                "Bridged",
+                fixed_colors=("#c8f7c5", "#2ca02c"),
+            )
             if state["show_bridged"] and state["bridged_spindles"] is not None
             else 0
         )
@@ -383,9 +501,15 @@ def main() -> None:
             else 0
         )
 
-        art_status = f"ARTIFACT ({np.sum(art_ep) / fs:.1f}s)" if np.any(art_ep) else "CLEAN"
+        art_status = (
+            f"ARTIFACT ({np.sum(art_ep) / fs:.1f}s)" if np.any(art_ep) else "CLEAN"
+        )
         ch_tag = f">={min_channels_threshold}ch" if state["filter_min_ch"] else "1+ch"
-        cnt_str = f"C:{c_cnt} B:{b_cnt} Y:{y_cnt}" if compare_mode else f"YASA ({ch_tag}): {y_cnt}"
+        cnt_str = (
+            f"C:{c_cnt} B:{b_cnt} Y:{y_cnt}"
+            if compare_mode
+            else f"YASA ({ch_tag}): {y_cnt}"
+        )
         ax_eeg.set_title(
             f"[{state['edf_name']}] Epoch {ep + 1}/{state['n_epochs']} | {time_str} | {STAGE_NAMES.get(stage, stage)} "
             f"| [{art_status}] | HR: {hr_str} ({ecg_stats['n_beats']} beats) | {cnt_str} | ±{int(y_lim)} µV",
@@ -419,7 +543,11 @@ def main() -> None:
         if not pool:
             pool = active_yasa()
         ep_len = state["epoch_len"]
-        rng = range(state["epoch"] + 1, state["n_epochs"]) if direction > 0 else range(state["epoch"] - 1, -1, -1)
+        rng = (
+            range(state["epoch"] + 1, state["n_epochs"])
+            if direction > 0
+            else range(state["epoch"] - 1, -1, -1)
+        )
         for ep in rng:
             s, e = ep * ep_len, (ep + 1) * ep_len
             if any(sp["end"] > s and sp["start"] < e for sp in pool):
@@ -428,7 +556,11 @@ def main() -> None:
                 return
 
     def jump_artifact(direction: int = 1) -> None:
-        rng = range(state["epoch"] + 1, state["n_epochs"]) if direction > 0 else range(state["epoch"] - 1, -1, -1)
+        rng = (
+            range(state["epoch"] + 1, state["n_epochs"])
+            if direction > 0
+            else range(state["epoch"] - 1, -1, -1)
+        )
         for ep in rng:
             if state["art_epochs"][ep]:
                 state["epoch"] = ep
@@ -461,13 +593,17 @@ def main() -> None:
         state["show_artifacts"] = not state["show_artifacts"]
         artists["art_span_col"].set_visible(state["show_artifacts"])
         artists["art_bar_col"].set_visible(state["show_artifacts"])
-        btn_art.label.set_text(f"Artifacts: {'ON' if state['show_artifacts'] else 'OFF'}")
+        btn_art.label.set_text(
+            f"Artifacts: {'ON' if state['show_artifacts'] else 'OFF'}"
+        )
         btn_art.color = "#ffcccc" if state["show_artifacts"] else "#e0e0e0"
         update_view()
 
     def toggle_min_ch(_event=None) -> None:
         state["filter_min_ch"] = not state["filter_min_ch"]
-        btn_min_ch.label.set_text(f">={min_channels_threshold} Ch: {'ON' if state['filter_min_ch'] else 'OFF'}")
+        btn_min_ch.label.set_text(
+            f">={min_channels_threshold} Ch: {'ON' if state['filter_min_ch'] else 'OFF'}"
+        )
         btn_min_ch.color = "#e6ccff" if state["filter_min_ch"] else "#e0e0e0"
         update_hyp_title()
         update_view()
@@ -522,20 +658,34 @@ def main() -> None:
             state["show_rpeaks"] = not state["show_rpeaks"]
             update_view()
 
-    btn_prev_rec = Button(plt.axes([0.02, 0.035, 0.08, 0.05]), "◀◀ Rec", color="#e2e8f0")
-    btn_next_rec = Button(plt.axes([0.11, 0.035, 0.08, 0.05]), "Rec ▶▶", color="#e2e8f0")
+    btn_prev_rec = Button(
+        plt.axes([0.02, 0.035, 0.08, 0.05]), "◀◀ Rec", color="#e2e8f0"
+    )
+    btn_next_rec = Button(
+        plt.axes([0.11, 0.035, 0.08, 0.05]), "Rec ▶▶", color="#e2e8f0"
+    )
     btn_prev = Button(plt.axes([0.20, 0.035, 0.07, 0.05]), "◀ Ep")
     btn_next = Button(plt.axes([0.28, 0.035, 0.07, 0.05]), "Ep ▶")
-    btn_pspn = Button(plt.axes([0.36, 0.035, 0.095, 0.05]), "◀ Prev Spn", color="#ffebcc")
-    btn_nspn = Button(plt.axes([0.465, 0.035, 0.095, 0.05]), "Next Spn ▶", color="#ffebcc")
+    btn_pspn = Button(
+        plt.axes([0.36, 0.035, 0.095, 0.05]), "◀ Prev Spn", color="#ffebcc"
+    )
+    btn_nspn = Button(
+        plt.axes([0.465, 0.035, 0.095, 0.05]), "Next Spn ▶", color="#ffebcc"
+    )
     btn_custom = Button(
         plt.axes([0.57, 0.035, 0.095, 0.05]),
         f"Custom: {'ON' if args.compare_custom else 'OFF'}",
         color="#ffe0b2" if args.compare_custom else "#e0e0e0",
     )
     btn_yasa = Button(plt.axes([0.675, 0.035, 0.09, 0.05]), "YASA: ON", color="#d0edff")
-    btn_art = Button(plt.axes([0.775, 0.035, 0.10, 0.05]), "Artifacts: ON", color="#ffcccc")
-    btn_min_ch = Button(plt.axes([0.885, 0.035, 0.095, 0.05]), f">={min_channels_threshold} Ch: OFF", color="#e0e0e0")
+    btn_art = Button(
+        plt.axes([0.775, 0.035, 0.10, 0.05]), "Artifacts: ON", color="#ffcccc"
+    )
+    btn_min_ch = Button(
+        plt.axes([0.885, 0.035, 0.095, 0.05]),
+        f">={min_channels_threshold} Ch: OFF",
+        color="#e0e0e0",
+    )
 
     btn_prev_rec.on_clicked(lambda _: step_recording(-1))
     btn_next_rec.on_clicked(lambda _: step_recording(1))

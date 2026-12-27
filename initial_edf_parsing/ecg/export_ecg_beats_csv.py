@@ -18,28 +18,19 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor
 import os
 from pathlib import Path
-import sys
 import warnings
 
 import neurokit2 as nk
 import numpy as np
 import pandas as pd
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
+from initial_edf_parsing.core.constants import ECG_CHANNEL, STAGE_NAMES
+from initial_edf_parsing.core.paths import ECG_BEATS_CSV_DIR, HYPART_DIR, PROJECT_ROOT
 from initial_edf_parsing.core.reading_working import (
-    ECG_CHANNEL,
-    HYPART_DIR,
-    PROJECT_ROOT as CORE_ROOT,
-    STAGE_NAMES,
     edf_files,
     load_ecg,
     load_hypart,
 )
-
-ECG_BEATS_CSV_DIR = CORE_ROOT / "outputs" / "ecg_beats_csv"
 
 # Ordered mapping of NeuroKit2 delineation keys -> CSV column prefix
 WAVE_KEY_MAP: tuple[tuple[str, str], ...] = (
@@ -184,7 +175,7 @@ def export_ecg_beats_for_recording(
     if not quiet:
         print(
             f"Saved {len(df):6d} delineated ECG beats ({method}) from {edf_name} "
-            f"-> {out_csv.relative_to(CORE_ROOT)}"
+            f"-> {out_csv.relative_to(PROJECT_ROOT)}"
         )
     return out_csv
 
@@ -239,7 +230,7 @@ def export_all_recordings(
         for edf_name, out_csv, n_beats in pool.map(_export_one_worker, tasks):
             print(
                 f"Saved {n_beats:6d} delineated ECG beats ({method}) from {edf_name} "
-                f"-> {out_csv.relative_to(CORE_ROOT)}"
+                f"-> {out_csv.relative_to(PROJECT_ROOT)}"
             )
 
 

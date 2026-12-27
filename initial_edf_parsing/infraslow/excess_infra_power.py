@@ -6,7 +6,6 @@ Same method as fsa.py (see infraslow.py), plus:
   - longest clean N2 time trace showing the slowly changing spindle rate
 """
 
-from pathlib import Path
 import sys
 import matplotlib
 
@@ -16,10 +15,6 @@ if "--show" not in sys.argv:
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.signal.windows import gaussian
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
 from initial_edf_parsing.core.plot_caption import INFRASLOW_FIG_DIR, PLOT_CAPTIONS, savefig_with_caption
 from initial_edf_parsing.core.reading_working import load_recording
