@@ -63,6 +63,7 @@ def read_edf(file_path: Path | str, channels: list[str] | None = None) -> dict:
         - 'signals': dict mapping label -> 1D numpy array
         - 'fs': dict mapping label -> sample rate (convenient lookup)
     """
+    # Step 1: Resolve path and open EDF header/signal reader
     file_path = Path(file_path)
 
     with pyedflib.EdfReader(str(file_path)) as edf:
@@ -73,6 +74,7 @@ def read_edf(file_path: Path | str, channels: list[str] | None = None) -> dict:
         sample_rates = []
         loaded_labels = []
 
+        # Step 2: Read each requested channel into a 1D float64 array and record its sampling rate (Hz)
         for label in target_labels:
             if label not in all_labels:
                 raise ValueError(
@@ -116,13 +118,13 @@ def load_hypart(file_path: Path | str) -> tuple[np.ndarray, np.ndarray, list[str
     with open(file_path, "r") as f:
         lines = f.readlines()
 
-    # 1. Decode Hypnogram: line 0 is "Hypno,stage0,dur0,stage1,dur1,..."
+    # Step 1: Decode Hypnogram: line 0 is "Hypno,stage0,dur0,stage1,dur1,..."
     # Reshape pairs into (n_runs, 2) and expand each stage code by its sample duration
     raw_hyp = lines[0].strip().split(",")
     dur_col_hyp = np.array(raw_hyp[1:], dtype=np.int32).reshape(-1, 2)
     hypnogram = np.repeat(dur_col_hyp[:, 0], dur_col_hyp[:, 1]).astype(np.int8)
 
-    # 2. Decode Artifact channels: each remaining line is "<chan_label>,flag0,dur0,flag1,dur1,..."
+    # Step 2: Decode Artifact channels: each remaining line is "<chan_label>,flag0,dur0,flag1,dur1,..."
     art_channels = []
     art_list = []
 
@@ -132,7 +134,7 @@ def load_hypart(file_path: Path | str) -> tuple[np.ndarray, np.ndarray, list[str
         enart = np.array(parts[1:], dtype=np.int32).reshape(-1, 2)
         art_list.append(np.repeat(enart[:, 0], enart[:, 1]).astype(np.int8))
 
-    # Stack 1D artifact arrays column-wise into shape (n_samples, n_art_channels)
+    # Step 3: Stack 1D artifact arrays column-wise into shape (n_samples, n_art_channels)
     artefacts = np.column_stack(art_list)
     return hypnogram, artefacts, art_channels
 
@@ -160,13 +162,16 @@ def load_recording(edf_name: str, channel: str):
     art_idx : int
         Column of `artefacts` belonging to this channel (e.g. "ArtiFFT C3-A2").
     """
+    # Step 1: Resolve matching .edf and .hypart paths
     edf_path = DATA_DIR / edf_name
     hypart_path = HYPART_DIR / f"{edf_path.stem}.hypart"
 
+    # Step 2: Load the requested EEG channel (uV) and its sampling rate (Hz)
     edf_data = read_edf(edf_path, channels=[channel])
     signal = edf_data["signals"][channel]
     fs = int(edf_data["sample_rates"][0])
 
+    # Step 3: Load sleep-stage hypnogram and artifact matrix, then match channel's artifact column
     hypnogram, artefacts, art_channels = load_hypart(hypart_path)
 
     # Left channels are referenced to A2, right channels to A1 (e.g. "ArtiFFT C4-A1")
@@ -257,6 +262,7 @@ def detect_ecg_rpeaks(
     polarity : float
         Detected dominant QRS polarity (+1.0 or -1.0).
     """
+    # Step 1: Clean raw ECG (high-pass / powerline removal) using NeuroKit2
     ecg_arr = np.asarray(ecg_raw, dtype=np.float64)
     if ecg_arr.size == 0:
         return ecg_arr, np.array([], dtype=int), 1.0
@@ -266,7 +272,7 @@ def detect_ecg_rpeaks(
         dtype=np.float64,
     )
 
-    # Detect lead polarity with NeuroKit2 on a representative subset (<= 3 min)
+    # Step 2: Detect lead polarity with NeuroKit2 on a representative subset (<= 3 min)
     # because nk.ecg_invert's rolling window scales super-linearly on full-night traces.
     win_len = int(60 * fs)
     if ecg_clean.size > 3 * win_len:
@@ -281,7 +287,7 @@ def detect_ecg_rpeaks(
 
     _, is_inverted = nk.ecg_invert(polarity_probe, sampling_rate=fs)
     polarity = -1.0 if is_inverted else 1.0
-    # Orient R-peaks upward before calling NeuroKit2 peak detection
+    # Step 3: Orient R-peaks upward and detect R-peak sample indices
     ecg_oriented = ecg_clean * polarity
 
     _, info = nk.ecg_peaks(
@@ -373,6 +379,7 @@ def compute_epoch_ecg_stats(
     -------
     dict with keys 'rpeaks', 'n_beats', 'hr_bpm', 'mean_rr_ms', 'sdnn_ms', 'rmssd_ms'.
     """
+    # Step 1: Select R-peaks falling inside [start, end); need >= 2 beats for an R-R interval
     ep_peaks = rpeaks[(rpeaks >= start) & (rpeaks < end)]
     n_beats = int(len(ep_peaks))
     if n_beats < 2:
@@ -385,6 +392,7 @@ def compute_epoch_ecg_stats(
             "rmssd_ms": float("nan"),
         }
 
+    # Step 2: Compute time-domain HRV (MeanNN, SDNN, RMSSD in ms) and instantaneous HR (bpm)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         hrv_df = nk.hrv_time(ep_peaks, sampling_rate=fs)
@@ -393,6 +401,7 @@ def compute_epoch_ecg_stats(
             dtype=np.float64,
         )
 
+    # Step 3: Extract summary scalars with fallback to 60000 / mean_rr_ms if rate is empty
     mean_rr_ms = float(hrv_df["HRV_MeanNN"].iloc[0]) if "HRV_MeanNN" in hrv_df else float("nan")
     sdnn_ms = float(hrv_df["HRV_SDNN"].iloc[0]) if "HRV_SDNN" in hrv_df else float("nan")
     rmssd_ms = float(hrv_df["HRV_RMSSD"].iloc[0]) if "HRV_RMSSD" in hrv_df else float("nan")

@@ -56,11 +56,11 @@ class SpindleSpan:
 
 def main() -> None:
     """Computes clean 10 s epoch Welch PSDs across N2/N3/N4 and saves PSD + raw trace figures."""
-    # 1. Load data and annotations (only C3 is read, 256 Hz in uV)
+    # Step 1: Load data and annotations (only C3 is read, 256 Hz in uV)
     edf_name = "BB0008_SP2.edf"
     c3_signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, "C3")
 
-    # 2. Settings: 10 s non-overlapping epochs; 4 s Hann Welch windows (50% overlap -> 0.25 Hz bin spacing)
+    # Step 2: Settings — 10 s non-overlapping epochs; 4 s Hann Welch windows (50% overlap -> 0.25 Hz bin spacing)
     epoch_sec = 10
     epoch_len = fs * epoch_sec
     nperseg = fs * 4  # 4-second Welch window gives 0.25 Hz resolution
@@ -81,7 +81,7 @@ def main() -> None:
     clean_n2_epochs: list[CleanEpoch] = []
     sample_epochs: dict[str, np.ndarray] = {}
 
-    # 3. Extract clean epochs (artefacts == 0) and compute PSDs
+    # Step 3: Extract clean 10 s epochs (all samples have artefact == 0) and compute Welch PSD
     n_epochs = len(c3_signal) // epoch_len
 
     for i in range(n_epochs):
@@ -93,6 +93,7 @@ def main() -> None:
 
         current_stage = hypnogram[start:end]
         for name, stage_vals in stages.items():
+            # Keep only homogeneous epochs where all 2560 samples belong to the target stage
             if np.all(np.isin(current_stage, stage_vals)):
                 segment = c3_signal[start:end]
                 _, psd = welch(
@@ -109,7 +110,7 @@ def main() -> None:
                 elif name not in sample_epochs:
                     sample_epochs[name] = segment
 
-    # Pick a clean 10 s N2 epoch containing the highest-amplitude interior YASA spindle (1..9 s)
+    # Step 4: Pick a clean 10 s N2 epoch containing the highest-amplitude interior YASA spindle (1..9 s)
     yasa_n2 = load_yasa_spindles_csv(edf_name, fs, allowed_stages={"N2"})
     best_n2_seg = clean_n2_epochs[0].segment if clean_n2_epochs else None
     best_n2_sp: SpindleSpan | None = None
@@ -128,7 +129,7 @@ def main() -> None:
         ordered_samples.update(sample_epochs)
         sample_epochs = ordered_samples
 
-    # 4. Plot PSD Comparison
+    # Step 5: Plot 2-panel PSD comparison (Left = log 0.5-25 Hz, Right = linear 8-20 Hz sigma)
     fig_psd, (ax_log, ax_sig) = plt.subplots(1, 2, figsize=(14, 6))
 
     # Subplot A: Full spectrum on logarithmic scale (0.5 - 25 Hz)
@@ -199,7 +200,7 @@ def main() -> None:
     fig_psd.savefig(psd_out_path, dpi=150)
     print(f"Saved {psd_out_path}")
 
-    # 5. Plot Time-Domain Traces
+    # Step 6: Plot 10 s raw EEG traces for N2, N3, and N4 on a shared +/-100 uV scale
     if sample_epochs:
         t = np.linspace(0, epoch_sec, epoch_len)
         fig, axes = plt.subplots(

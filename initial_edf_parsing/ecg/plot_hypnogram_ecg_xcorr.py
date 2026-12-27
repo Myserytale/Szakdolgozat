@@ -56,6 +56,7 @@ STAGE_SPECS = [
 
 def main() -> None:
     """Compute state and derivative cross-correlations across all nights and save figure."""
+    # Step 1: Load lights-off/lights-on sleep windows and initialize per-stage curve lists
     windows = load_bed_wake_windows(BED_WAKE_CSV)
     state_curves: dict[str, list[np.ndarray]] = {name: [] for name, *_ in STAGE_SPECS}
     deriv_curves: dict[str, list[np.ndarray]] = {name: [] for name, *_ in STAGE_SPECS}
@@ -66,6 +67,7 @@ def main() -> None:
         stem = edf_path.stem
         if stem not in windows:
             continue
+        # Step 2: Load each night's ECG R-peaks and hypnogram, align to 1 Hz inside sleep window
         off_s, on_s = windows[stem]
         ecg_d = load_ecg(edf_path.name)
         fs = float(ecg_d["fs"])
@@ -82,6 +84,7 @@ def main() -> None:
         n = min(len(hyp_1hz), len(rr_1hz))
         hyp_1hz, rr_1hz = hyp_1hz[:n], rr_1hz[:n]
 
+        # Step 3: Compute state-level (±10 min) and derivative-level (±120 s) cross-correlations
         # Compute Gaussian-smoothed time derivative of R-R interval (ms/s)
         d_rr = smooth_derivative(rr_1hz, DERIV_SIGMA_S)
 
@@ -98,7 +101,7 @@ def main() -> None:
             state_curves[name].append(r_s)
             deriv_curves[name].append(r_d)
 
-    # 2. Plot 1x2 figure
+    # Step 4: Plot 1x2 Mean ± SEM curves across all 14 nights (Panel A: state; Panel B: derivative)
     fig, (ax_s, ax_d) = plt.subplots(1, 2, figsize=(14.5, 5.8))
     # Convert state-level lags from seconds to minutes for readability over ±10 min
     tau_state_min = lags_state / 60.0

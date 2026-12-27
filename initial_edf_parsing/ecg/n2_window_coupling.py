@@ -107,6 +107,7 @@ def _summarize_by_night(
     Returns:
         ``(by_night, by_subject)`` DataFrames.
     """
+    # Step 1: Filter to usable intervals and log-transform >=300 s positive HF power
     usable = intervals.loc[intervals["usable_segment"].eq(1)].copy()
     hf_power = pd.to_numeric(usable["hf_power"], errors="coerce")
     usable["log10_hf_power"] = np.nan
@@ -116,6 +117,7 @@ def _summarize_by_night(
         hf_power.loc[positive_hf]
     )
 
+    # Step 2: Compute within-recording Spearman rho for each of the 4 spindle-HRV pairings
     night_rows = []
     for recording in recordings:
         subject, recording_part = recording.split("_SP", maxsplit=1)
@@ -149,6 +151,7 @@ def _summarize_by_night(
                 }
             )
 
+    # Step 3: Aggregate per-night correlations into descriptive participant medians/ranges
     by_night = pd.DataFrame(night_rows)
     by_subject = (
         by_night.groupby(["subject", "eeg_feature", "ecg_feature", "comparison"])
@@ -177,6 +180,7 @@ def _plot_night_correlations(
         window_sec: Fixed window duration in seconds, or ``None`` for full N2 bouts.
         max_eeg_artifact_frac: Maximum tolerated EEG artifact fraction per interval.
     """
+    # Step 1: Plot each participant's episode-by-episode Spearman rho curve (size proportional to n)
     fig, axes = plt.subplots(2, 2, figsize=(13.2, 8.6), sharex=True, sharey=True)
     xticks = sorted(by_night["recording_number"].unique())
     for ax, (_, _, label) in zip(axes.flat, PAIRINGS):
@@ -230,6 +234,7 @@ def _plot_night_correlations(
         ax.grid(True, linestyle="--", alpha=0.3)
         ax.legend(loc="best", fontsize=8.0, framealpha=0.92)
 
+    # Step 2: Add title, layout adjustments, and save 2x2 figure
     pct = int(round(max_eeg_artifact_frac * 100))
     if window_sec is None:
         title_top = f"Within-Recording Stable N2 Bout Spindle–HRV Associations (≤{pct}% EEG Artifact)"
@@ -264,6 +269,7 @@ def analyze_recording(
     Returns:
         List of per-interval metric dictionaries.
     """
+    # Step 1: Load EEG, ECG, hypnogram, artifact mask, and YASA N2 spindles and verify alignment
     stem = edf_path.stem
     subject, recording_part = stem.split("_SP", maxsplit=1)
     recording_number = int(recording_part)
@@ -295,6 +301,7 @@ def analyze_recording(
     # When strict zero-artifact splitting is requested, split N2 bouts at every artifact sample
     base_mask = (is_n2 & clean_eeg) if max_eeg_artifact_frac == 0.0 else is_n2
 
+    # Step 2: Split contiguous N2 runs (full bouts or fixed >=300 s windows)
     rows = []
     interval_idx = 0
     for run_start, run_end in contiguous_runs(base_mask):
@@ -309,6 +316,7 @@ def analyze_recording(
                 )
             ]
 
+        # Step 3: Check EEG artifact fraction, count fast/slow spindles, and run ECG HRV pipeline
         for start, end in bounds:
             start_s, end_s = start / eeg_fs, end / eeg_fs
             duration_s = (end - start) / eeg_fs
@@ -387,6 +395,7 @@ def analyze_recording(
 
 def main() -> None:
     """Parse CLI arguments, run N2 spindle-HRV coupling analysis, and save CSVs + plot."""
+    # Step 1: Parse and validate CLI arguments (--window-sec >= 300, artifact frac in [0, 1))
     parser = argparse.ArgumentParser(
         description=(
             "Align spindle density and ECG-derived HRV over complete, stable "
@@ -429,6 +438,7 @@ def main() -> None:
     by_subject_path = REPORTS_DIR / f"{output_stem}_by_subject.csv"
     plot_path = ECG_FIG_DIR / f"{output_stem}.png"
 
+    # Step 2: Handle --plot-only fast path or load NeuroKit2 ECG pipeline config
     if args.plot_only:
         if not by_night_path.is_file():
             parser.error(f"Missing report for --plot-only: {by_night_path}")
@@ -455,6 +465,7 @@ def main() -> None:
     if missing_edfs:
         parser.error(f"EDF file(s) not found: {', '.join(map(str, missing_edfs))}")
 
+    # Step 3: Analyze all selected EDFs, summarize by night/subject, and save CSVs + plot
     rows = []
     for edf_path in selected_edfs:
         print(f"Analyzing {edf_path.name}...")

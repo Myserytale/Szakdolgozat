@@ -61,15 +61,17 @@ def load_n2_bins(bin_sec: int, exclude_boundary_bins: bool = False) -> pd.DataFr
     pd.DataFrame
         N2-only rows sorted by `(recording_id, t_start_s)` with a `bout_id` column.
     """
+    # Step 1: Load the uniform grid CSV and sort chronologically within each recording
     ts_path = COUPLING_DATASET_DIR / f"timeseries_{bin_sec}s.csv"
     df = pd.read_csv(ts_path)
     df = df.sort_values(["recording_id", "t_start_s"]).reset_index(drop=True)
 
-    # Identify contiguous N2 bouts (reset bout_id on stage or recording transitions)
+    # Step 2: Identify contiguous N2 bouts (reset bout_id on stage or recording transitions)
     is_n2 = df["stage_code"] == STAGE
     bout_change = is_n2.ne(is_n2.shift(1)) | df["recording_id"].ne(df["recording_id"].shift(1))
     df["bout_id"] = bout_change.cumsum()
 
+    # Step 3: Keep N2 bins only, optionally dropping the first 3 and final bin of each bout
     n2 = df.loc[is_n2].copy()
     if exclude_boundary_bins:
         pos_in_bout = n2.groupby("bout_id").cumcount()
@@ -112,7 +114,7 @@ def summarize_per_recording(
     bins = n2_bins.copy()
     bins["has_spindle"] = bins["has_spindle"].astype("int8")
 
-    # Count non-spindle (0) vs. spindle (1) N2 bins per recording
+    # Step 1: Count non-spindle (0) vs. spindle (1) N2 bins and compute per-recording medians
     counts = (
         bins.groupby([*keys, "has_spindle"], observed=True)
         .size()
@@ -130,6 +132,7 @@ def summarize_per_recording(
     summary_rows = []
     rec_index = pd.MultiIndex.from_frame(per_rec[keys])
 
+    # Step 2: Compute paired differences (spindle - no_spindle) and exploratory Wilcoxon tests
     for metric in metrics:
         no_sp = wide[(metric, 0)].reindex(rec_index).to_numpy(dtype=float)
         sp = wide[(metric, 1)].reindex(rec_index).to_numpy(dtype=float)
@@ -241,10 +244,10 @@ def plot_paired_differences(
         else {}
     )
 
-    # Split metrics: strictly positive baselines can be normalized to %Δ;
-    # zero-crossing metrics (like dHR_dt) must be plotted in raw physical units
+    # Step 1: Partition metrics into %Δ-eligible (strictly positive baseline) vs. raw Δ (zero-crossing)
     pct_metrics: list[str] = []
     raw_metrics: list[str] = []
+    # Step 2: Compute paired differences (spindle - no_spindle) and exploratory Wilcoxon tests
     for metric in metrics:
         paired = per_rec.dropna(subset=[f"{metric}__no_spindle", f"{metric}__spindle"])
         if not paired.empty and (paired[f"{metric}__no_spindle"] > 0).all():
@@ -269,6 +272,7 @@ def plot_paired_differences(
         squeeze=False,
     )
 
+    # Step 2: Plot each panel group (per-recording dots colored by subject + summary line)
     for ax, (group_metrics, is_pct, title, xlabel) in zip(axes[:, 0], panel_groups):
         y_centers = list(reversed(range(len(group_metrics))))
         # Vertical dashed line at 0 marks "no difference between spindle and non-spindle bins"
@@ -360,10 +364,12 @@ def main() -> None:
     parser.add_argument("--show", action="store_true", help="Display the plot after saving it.")
     args = parser.parse_args()
 
+    # Step 1: Load N2 bins and compute per-recording paired medians + Wilcoxon summary
     n2_bins = load_n2_bins(args.bin_sec, exclude_boundary_bins=args.exclude_boundary_bins)
     if n2_bins.empty:
         raise ValueError("No N2 bins found in the selected timeseries dataset.")
 
+    # Step 2: Save CSV tables and render paired-difference figure
     per_rec, summary = summarize_per_recording(n2_bins, DEFAULT_METRICS)
     per_recording_path = COUPLING_DATASET_DIR / "n2_spindle_vs_no_spindle_per_recording.csv"
     summary_path = COUPLING_DATASET_DIR / "n2_spindle_vs_no_spindle_summary.csv"

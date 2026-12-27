@@ -102,11 +102,11 @@ def detect_yasa_spindles_with_sw_coupling(
         "SleepStage", "SWPhase", "coupled_sw_idx", "ndPAC",
     ]
 
-    # Mask artifact samples as stage -1 so YASA skips them during threshold estimation
+    # Step 1: Mask artifact samples as stage -1 so YASA skips them during threshold estimation
     clean_hyp = np.asarray(hyp, dtype=np.int16).copy()
     clean_hyp[art_mask] = -1
 
-    # Run YASA spindle detection; suppress benign divide-by-zero warnings on flat segments
+    # Step 2: Run YASA spindle detection (11–16 Hz) over the clean NREM segments
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
@@ -129,7 +129,7 @@ def detect_yasa_spindles_with_sw_coupling(
     if df_sp is None or df_sp.empty:
         return pd.DataFrame(columns=cols)
 
-    # Extract NumPy arrays of slow-wave boundaries once for fast vectorized interval lookup
+    # Step 3: Extract slow-wave boundaries once for fast interval matching
     n_samples = len(art_mask)
     sw_starts = df_sw["Start"].to_numpy(float) if not df_sw.empty else np.empty(0)
     sw_ends = df_sw["End"].to_numpy(float) if not df_sw.empty else np.empty(0)
@@ -146,14 +146,12 @@ def detect_yasa_spindles_with_sw_coupling(
         if i1 <= i0 or np.any(art_mask[i0:i1]):
             continue
 
-        # Pin the spindle peak to the maximum of the continuous 11–16 Hz Hilbert envelope
-        # and sample the slow-wave phase (rad) at that exact peak sample
+        # Step 4: Pin spindle peak to the 11–16 Hz Hilbert envelope maximum and read SW phase (rad)
         peak_idx = i0 + int(np.argmax(sp_env[i0:i1]))
         peak_s = peak_idx / float(fs)
         phase_rad = float(sw_phase[peak_idx])
 
-        # Match to a slow wave whose [Start, End] window contains this spindle's peak;
-        # if multiple slow waves overlap, choose the one with the closest NegPeak
+        # Step 5: Match to an overlapping slow wave [Start, End] (closest NegPeak if >1 overlap)
         sw_idx = -1
         ndpac = 0.0
         if len(sw_starts):

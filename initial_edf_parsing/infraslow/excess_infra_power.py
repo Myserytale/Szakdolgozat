@@ -31,20 +31,21 @@ from initial_edf_parsing.spindles.spindles import load_yasa_spindles_csv
 
 def main() -> None:
     """Computes C3 N2 Excess Infra Power and renders the 3-panel summary figure."""
-    # 1. Settings: 4 Hz binary spindle signal on C3 in BB0008_SP2
+    # Step 1: Settings — 4 Hz binary spindle signal on C3 in BB0008_SP2
     edf_name = "BB0008_SP2.edf"
     channel = "C3"
     fs_down = 4  # rate of the binary spindle signal (Hz)
 
-    # 2. Load recording annotations & pre-exported clean N2 YASA spindles (uV / Hz)
+    # Step 2: Load recording annotations & pre-exported clean N2 YASA spindles (uV / Hz)
     signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
+    # Clean N2 mask: stage == 2 and artifact flag == 0
     is_n2 = (hypnogram == 2) & (artefacts[:, art_idx] == 0)
 
     export_spindles_for_recording(edf_name, channel=channel, overwrite=False)
     spindles = load_yasa_spindles_csv(edf_name, fs, allowed_stages={"N2"})
     print(f"{len(spindles)} clean N2 YASA spindles loaded from CSV ({channel})")
 
-    # 3. Compute Excess Infra Power: EIP(f) = PSD_orig(f) / PSD_perm(f) - 1
+    # Step 3: Compute Excess Infra Power: EIP(f) = PSD_orig(f) / PSD_perm(f) - 1
     res = compute_eip(spindles, is_n2, fs, fs_down=fs_down)
     f, eip = res["f"], res["eip"]
     segments = res["segments"]
@@ -62,7 +63,7 @@ def main() -> None:
         f"peak EIP {peak_val:.3f} | integrated EIP {int_eip:.2f}"
     )
 
-    # 4. Plot 2x2 GridSpec (top: 3-60 mHz PSD & EIP; bottom: full-width binary train + rate)
+    # Step 4: Plot 2x2 GridSpec (top: 3-60 mHz PSD & EIP; bottom: full-width binary train + rate)
     fig = plt.figure(figsize=(14, 8))
     gs = fig.add_gridspec(2, 2, height_ratios=[1.2, 1])
     show = (f_mhz >= 3) & (f_mhz <= 60)

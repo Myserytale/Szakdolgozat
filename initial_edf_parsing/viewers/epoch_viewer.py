@@ -66,6 +66,7 @@ def _resolve_rec_index(edf_names: list[str], target: str | None) -> int:
 
 def main() -> None:
     """Launch the interactive Matplotlib 30 s epoch & spindle viewer."""
+    # Step 1: Parse CLI options and initialize the mutable viewer state dictionary.
     parser = argparse.ArgumentParser(
         description="Interactive 30 s PSG epoch & spindle viewer."
     )
@@ -149,6 +150,7 @@ def main() -> None:
 
     def load_current_recording() -> None:
         """Load EEG, EKG, hypnogram, artifacts, and YASA CSV spindles for `state['rec_idx']`."""
+        # Step 1: Load EEG, hypnogram, artifact flags, and aligned EKG + R-peaks.
         edf_name = edf_names[state["rec_idx"]]
         state["edf_name"] = edf_name
         print(f"Loading {edf_name} ({channel}), EKG & YASA spindle CSV...")
@@ -161,11 +163,13 @@ def main() -> None:
                 f"Sampling rate mismatch for {edf_name}: EEG={fs} vs EKG={ecg_data['fs']}"
             )
 
+        # Step 2: Compute 11-16 Hz sigma bandpass + Hilbert envelope for the whole night.
         # Precompute 11-16 Hz sigma bandpass and Hilbert envelope for the whole night.
         sos = butter(4, (11, 16), btype="bandpass", fs=fs, output="sos")
         sigma = sosfiltfilt(sos, signal)
         envelope = np.abs(hilbert(sigma))
 
+        # Step 3: Slice artifacts into 30 s epochs and load (or export) YASA spindle CSV.
         # Reshape sample-level artifact mask into (n_epochs, epoch_len) to flag any
         # 30 s epoch containing at least one artifacted sample.
         epoch_len = fs * epoch_sec
@@ -216,6 +220,7 @@ def main() -> None:
             return sp
         return filter_spindles_min_coincidence(sp, min_channels=min_channels_threshold)
 
+    # Step 2: Load the initial recording and build the 4-row Matplotlib figure.
     load_current_recording()
 
     fig, (ax_hyp, ax_eeg, ax_sig, ax_ecg) = plt.subplots(
@@ -278,6 +283,7 @@ def main() -> None:
 
     def rebuild_recording_axes() -> None:
         """Clear and reconstruct all 4 axes whenever a new EDF recording is loaded."""
+        # Step 1: Clear all 4 axes and draw the full-night hypnogram + artifact bars.
         for ax in (ax_hyp, ax_eeg, ax_sig, ax_ecg):
             ax.clear()
         artists["thresh_lines"].clear()
@@ -333,6 +339,7 @@ def main() -> None:
             state["epoch"], color="#0066cc", lw=2.0, zorder=5
         )
 
+        # Step 2: Create persistent line artists for EEG, sigma/envelope, and EKG + R-peaks.
         t = state["t"]
         (artists["eeg_line"],) = ax_eeg.plot(
             t, state["signal"][:epoch_len], lw=0.8, label=f"{channel} EEG"
@@ -439,12 +446,14 @@ def main() -> None:
     def update_view() -> None:
         """Update all traces, overlays, legends, and titles for the current epoch."""
         # Remove transient per-epoch overlays (spindle spans, artifact bands, text badges).
+        # Step 1: Remove transient per-epoch overlays (spindle spans, artifact bands, badges).
         while artists["highlights"]:
             try:
                 artists["highlights"].pop().remove()
             except ValueError:
                 pass
 
+        # Step 2: Update the hypnogram cursor and 30 s EEG, sigma, envelope, and EKG lines.
         ep = state["epoch"]
         fs = state["fs"]
         epoch_len = state["epoch_len"]
@@ -466,6 +475,7 @@ def main() -> None:
         artists["ecg_line"].set_ydata(state["ecg_clean"][start:end])
         ax_ecg.set_ylim(-ecg_y_lim, ecg_y_lim)
 
+        # Step 3: Compute epoch R-peaks / heart rate and overlay artifacts + active spindles.
         ecg_stats = compute_epoch_ecg_stats(state["ecg_rpeaks"], start, end, fs)
         if state["show_rpeaks"] and len(ecg_stats["rpeaks"]) > 0:
             artists["rpeak_line"].set_data(
@@ -702,6 +712,7 @@ def main() -> None:
             state["show_rpeaks"] = not state["show_rpeaks"]
             update_view()
 
+    # Step 3: Wire interactive bottom buttons, mouse-click, and keyboard shortcuts, then show GUI.
     btn_prev_rec = Button(
         plt.axes([0.02, 0.035, 0.08, 0.05]), "◀◀ Rec", color="#e2e8f0"
     )

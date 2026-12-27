@@ -32,8 +32,10 @@ def make_binary_signal(
     Returns:
         1D `float32` array of shape `(n_samples // (fs // fs_down),)` with 1.0 during spindles, 0.0 elsewhere.
     """
+    # Step 1: Downsampling factor (e.g. 256 Hz / 4 Hz = 64 samples per bin)
     factor = fs // fs_down
     binary = np.zeros(n_samples // factor, dtype=np.float32)
+    # Step 2: Set samples inside each [start, end) spindle interval to 1.0 (0.0 = no spindle)
     for sp in spindles:
         binary[sp["start"] // factor : sp["end"] // factor] = 1.0
     return binary
@@ -52,17 +54,18 @@ def shuffle_train(binary: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     Returns:
         1D `float32` surrogate array of the same length as `binary`.
     """
-    # Pad with 0 on both sides so diff == +1 marks spindle onsets and diff == -1 marks offsets
+    # Step 1: Find spindle onset (+1) and offset (-1) indices by padding with 0 on both ends
     transitions = np.diff(np.concatenate(([0], binary, [0])))
     spindle_starts = np.where(transitions == 1)[0]
     spindle_ends = np.where(transitions == -1)[0]
     if len(spindle_starts) <= 1:
         return binary.copy()
 
-    # Independently permute spindle lengths and the silent gaps between consecutive spindles
+    # Step 2: Independently permute spindle lengths and the silent gaps between consecutive spindles
     spindle_durations = rng.permutation(spindle_ends - spindle_starts)
     gap_durations = rng.permutation(spindle_starts[1:] - spindle_ends[:-1])
 
+    # Step 3: Reassemble the surrogate binary train preserving leading and trailing silence
     pieces = [np.zeros(spindle_starts[0], dtype=np.float32)]  # leading silence stays in place
     for idx, dur in enumerate(spindle_durations):
         pieces.append(np.ones(dur, dtype=np.float32))
@@ -106,13 +109,13 @@ def compute_eip(
     dict with keys `'f'` (Hz), `'psd_orig'`, `'psd_perm'`, `'eip'`, and `'segments'`
     (list of 1D binary segment arrays that were analysed).
     """
+    # Step 1: Build 4 Hz binary square wave (1=spindle, 0=none) and downsample clean-N2 mask to match
     rng = np.random.default_rng(seed)  # fixed seed -> same figure every run
 
-    # Build 4 Hz binary square wave and downsample the clean-N2 mask to match
     binary = make_binary_signal(spindles, len(clean_mask), fs, fs_down)
     mask_down = clean_mask[:: fs // fs_down][: len(binary)]
 
-    # 256 s Hann window at 4 Hz = 1024 samples -> 1/256 ≈ 0.0039 Hz frequency resolution
+    # Step 2: Configure Welch PSD (256 s Hann window at 4 Hz = 1024 samples -> 0.0039 Hz resolution)
     nperseg = window_sec * fs_down
     noverlap = int(nperseg * 0.75)
 
@@ -128,12 +131,13 @@ def compute_eip(
 
     orig_psds, perm_psds, segments = [], [], []
     freqs = None
-    # Process each contiguous clean N2 block >= 256 s that contains at least one spindle
+    # Step 3: Process each contiguous clean N2 block >= 256 s that contains at least one spindle
     for span in contiguous_runs(mask_down, min_len=nperseg):
         seg = binary[span.start : span.end]
         if seg.sum() == 0:  # no spindles -> nothing to analyse
             continue
         freqs, p_orig = psd(seg)
+        # Average `n_shuffles` (30) surrogate Welch PSDs for this segment
         surrogate_psds = []
         for _ in range(n_shuffles):
             _, p_surr = psd(shuffle_train(seg, rng))
@@ -148,7 +152,7 @@ def compute_eip(
             f"No clean segment of at least {window_sec} s contains spindles."
         )
 
-    # Average spectra across all valid clean N2 segments and compute relative excess power
+    # Step 4: Grand-average real & surrogate PSDs across segments and compute EIP = PSD_orig/PSD_perm - 1
     psd_orig = np.mean(orig_psds, axis=0)
     psd_perm = np.mean(perm_psds, axis=0)
     return {

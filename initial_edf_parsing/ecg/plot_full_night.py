@@ -50,7 +50,7 @@ OUT_PATH = OUT_FIG_DIR / "ecg_spindle_full_night.png"
 
 def main() -> None:
     """Load full-night ECG/HRV data for BB0008_SP2 and render the 3-row diagnostic plot."""
-    # 2. Load & align raw EDF tachogram and usable segment HRV CSV
+    # Step 1: Load sleep window, 1 Hz hypnogram, and raw ECG R-peaks -> 4 Hz tachogram
     # Look up lights-off and lights-on times (seconds) to compute total sleep window in hours
     off_s, on_s = load_bed_wake_windows(BED_WAKE_CSV)[STEM]
     sleep_dur_h = (on_s - off_s) / 3600.0
@@ -63,6 +63,7 @@ def main() -> None:
     # Convert R-peaks into a uniform 4 Hz instantaneous heart rate (bpm) tachogram
     tach = extract_clean_tachogram(ecg_d["rpeaks"], ecg_d["fs"], len(ecg_d["ecg_raw"]), fs_grid=FS_GRID)
 
+    # Step 2: Average the 4 Hz heart-rate grid into 30-second sleep-scoring epochs
     # Number of 4 Hz samples per 30 s sleep-scoring epoch (30 * 4 = 120 samples)
     samples_ep = int(EPOCH_SEC * FS_GRID)
     # Slice the 4 Hz IHR array to the [lights-off, lights-on] sleep window
@@ -78,6 +79,7 @@ def main() -> None:
     # Guard against all-NaN epochs (np.nanmean on an all-NaN row emits a RuntimeWarning)
     hr_30s = np.where(np.any(np.isfinite(ihr_mat), axis=1), np.nanmean(ihr_mat, axis=1), np.nan)
 
+    # Step 3: Load pre-computed NeuroKit2 usable HRV segments and convert timestamps to hours
     # Filter the HRV CSV to usable segments for this night and sanitize ±inf values
     seg_df = pd.read_csv(ECG_HYP_CSV).query("subject == @SUBJECT and sp == @SP and usable_segment == 1").copy()
     seg_df = seg_df.replace([np.inf, -np.inf], np.nan)
@@ -85,7 +87,7 @@ def main() -> None:
     t0 = (seg_df["period"].to_numpy(float) * 1200.0 + seg_df["start"].to_numpy(float)) / 3600.0
     t1 = t0 + seg_df["length"].to_numpy(float) / 3600.0
 
-    # 3. Plot 3-row figure (Hypnogram, Heart Rate, Segment HRV)
+    # Step 4: Draw the 3-row figure (Hypnogram, Heart Rate, Segment HRV) and save PNG
     fig, (ax_hyp, ax_hr, ax_hrv) = plt.subplots(
         3, 1, figsize=(13.5, 7.6), sharex=True, gridspec_kw={"height_ratios": [0.85, 1.15, 1.15], "hspace": 0.28}
     )

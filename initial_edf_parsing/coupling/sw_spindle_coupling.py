@@ -74,6 +74,7 @@ def process_recording(task: tuple[str, str, tuple[int, ...]]) -> RecordingSWCoup
     RecordingSWCoupling
         Per-recording averages over `[-HALF_SEC, +HALF_SEC]` around `NegPeak`.
     """
+    # Step 1: Load 256 Hz EEG, hypnogram, and artifact mask; flip polarity if EDF is negative-up
     edf_name, channel, stages = task
     signal, fs, hyp, art, art_idx = load_recording(edf_name, channel)
     signal = np.asarray(signal, dtype=np.float64)
@@ -81,7 +82,7 @@ def process_recording(task: tuple[str, str, tuple[int, ...]]) -> RecordingSWCoup
     if _is_edf_inverted(DATA_DIR / edf_name, channel):
         signal = -signal
 
-    # Detect NREM slow waves and compute continuous 11–13 Hz & 13–16 Hz Hilbert envelopes
+    # Step 2: Detect NREM slow waves and compute fast (13–16 Hz) & slow (11–13 Hz) Hilbert envelopes
     df_sw = detect_yasa_slow_waves(signal, fs, hyp, art, art_idx, channel=channel, stage_code=stages)
     fast_env = _hilbert_envelope(signal, fs, FAST_BAND)
     slow_env = _hilbert_envelope(signal, fs, SLOW_BAND)
@@ -91,7 +92,7 @@ def process_recording(task: tuple[str, str, tuple[int, ...]]) -> RecordingSWCoup
     art_col = art[:, art_idx]
     n_samples = len(signal)
 
-    # Accumulate sums across all clean slow waves so we can divide by n_sw at the end
+    # Step 3: Average clean [-1.5 s, +1.5 s] windows aligned to each slow-wave NegPeak (0 s)
     erp_sum = np.zeros(win_len, dtype=np.float64)
     fast_sum = np.zeros(win_len, dtype=np.float64)
     slow_sum = np.zeros(win_len, dtype=np.float64)
@@ -119,6 +120,7 @@ def process_recording(task: tuple[str, str, tuple[int, ...]]) -> RecordingSWCoup
             slow_sigma_pct=nan_arr,
         )
 
+    # Step 4: Normalize sigma envelopes to % change relative to their 3 s window mean
     erp_mean = erp_sum / n_sw
     fast_mean = fast_sum / n_sw
     slow_mean = slow_sum / n_sw
@@ -167,6 +169,7 @@ def plot_coupling(channel: str = "C3", stages: tuple[int, ...] = (2, 3, 4), show
     if not edf_files:
         raise FileNotFoundError("No .edf files found in Guildford/.")
 
+    # Step 1: Process all EDF recordings in parallel (up to 6 workers)
     tasks = [(p.name, channel, stages) for p in edf_files]
     n_workers = min(6, os.cpu_count() or 1, len(tasks))
     if n_workers > 1:
@@ -175,7 +178,7 @@ def plot_coupling(channel: str = "C3", stages: tuple[int, ...] = (2, 3, 4), show
     else:
         results = [process_recording(t) for t in tasks]
 
-    # Average per-recording curves equally across all nights (14 nights -> mean ± SEM)
+    # Step 2: Average per-recording curves equally across all nights (14 nights -> mean ± SEM)
     total_sw = sum(r.n_slow_waves for r in results)
     erp_mean, erp_sem = _mean_sem(np.stack([r.erp_mean for r in results]))
     fast_mean, fast_sem = _mean_sem(np.stack([r.fast_sigma_pct for r in results]))
@@ -186,6 +189,7 @@ def plot_coupling(channel: str = "C3", stages: tuple[int, ...] = (2, 3, 4), show
     # Locate the depolarizing up-state peak following the NegPeak trough at t = 0 s
     t_up = float(t[int(np.nanargmax(erp_mean))])
 
+    # Step 3: Plot top slow-wave ERP panel and bottom fast/slow sigma % modulation panel
     fig, (ax_sw, ax_sig) = plt.subplots(
         2, 1, sharex=True, figsize=(8.5, 5.4), gridspec_kw={"height_ratios": [1.0, 1.7], "hspace": 0.12}
     )

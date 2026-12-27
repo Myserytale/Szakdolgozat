@@ -63,6 +63,7 @@ def load_n2_phase_table(csv_path: Path) -> pd.DataFrame:
         Clean N2 rows with `bout_id`, `dhr_bout` (HR minus bout mean, bpm), and
         `dhr_rec` (HR minus recording mean, bpm).
     """
+    # Step 1: Read only the N2-coupling columns we need from the 1-second grid
     ts = pd.read_csv(
         csv_path,
         usecols=[
@@ -77,9 +78,12 @@ def load_n2_phase_table(csv_path: Path) -> pd.DataFrame:
             "ulf_phase_rad",
         ],
     )
+    # Step 2: Keep only Stage N2 (code 2) and label each continuous N2 bout with a unique bout_id
     n2 = label_n2_bouts(ts, stage_code=STAGE)
 
-    # ~50 s wave ΔHR is centered per N2 bout; 5–55 min wave ΔHR is centered per night
+    # Step 3: Subtract baseline HR so we measure relative heart-rate swings (Δ bpm):
+    # - For the fast ~50 s wave, subtract each N2 bout's own average HR (`dhr_bout`)
+    # - For the slow 5–55 min wave, subtract the whole night's N2 average HR (`dhr_rec`)
     n2["dhr_bout"] = n2["hr_bpm"] - n2.groupby("bout_id")["hr_bpm"].transform("mean")
     n2["dhr_rec"] = n2["hr_bpm"] - n2.groupby("recording_id")["hr_bpm"].transform("mean")
 
@@ -121,26 +125,29 @@ def compute_band_phase_summary(
         `occ_med`, `null_q025/q975`) plus per-night proof fields (`night_effects`, `peak_low_med`,
         `peak_low_q25`, `peak_low_q75`, `wilcoxon_p`).
     """
-    # Partition [-pi, +pi] into n_bins equal slices (0 rad = HR peak, +-pi = Low HR)
+    # Step 1: Divide the full heart-rate cycle [-180°, +180°] into 12 equal 30° slices
+    # (0 rad = HR peak; -pi / +pi rad = HR trough / Low HR)
     edges = np.linspace(-np.pi, np.pi, n_bins + 1)
     centers_deg = np.degrees((edges[:-1] + edges[1:]) / 2)
     rng = np.random.default_rng(seed)
 
+    # Keep only 1-second N2 rows where phase, ΔHR, spindle flag, and sigma power are all valid
     valid = n2.dropna(subset=[phase_col, dhr_col, "has_spindle", "sigma_power_uv2"])
     dhr_rows, sp_rows, sig_rows, occ_rows, surr_rows = [], [], [], [], []
     night_effects: list[NightPhaseEffect] = []
 
+    # Step 2: Compute phase-slice rates and circular-shift chance tests separately for each night
     for rec_id, rec_df in valid.groupby("recording_id", sort=True):
         subj_id = str(rec_df["subject_id"].iloc[0])
         phase_rad = rec_df[phase_col].to_numpy(dtype=float)
 
-        # Assign each 1 s sample to its 30° phase slice [0 .. n_bins-1]
+        # Map each 1-second phase value (radians) to its 30° slice index [0 .. 11]
         pbin = np.clip(np.digitize(phase_rad, edges) - 1, 0, n_bins - 1)
         has_sp = rec_df["has_spindle"].to_numpy(dtype=float)
         dhr = rec_df[dhr_col].to_numpy(dtype=float)
         sigma = rec_df["sigma_power_uv2"].to_numpy(dtype=float)
 
-        # Recording-level N2 baselines used to express each slice as % change vs. N2 mean
+        # Night-wide N2 averages (used to express each slice as % above or below this night's mean)
         base_sp = float(has_sp.mean())
         base_sig = float(sigma.mean())
         total_seconds = float(len(rec_df))
@@ -150,29 +157,34 @@ def compute_band_phase_summary(
         sp_rel_pct = np.full(n_bins, np.nan, dtype=float)
         sig_rel_pct = np.full(n_bins, np.nan, dtype=float)
 
+        # Step 3: For each of the 12 phase slices, compute N2 occupancy, ΔHR, spindle rate %Δ, and sigma %Δ
         bin_masks = [pbin == bin_idx for bin_idx in range(n_bins)]
         for bin_idx, in_bin in enumerate(bin_masks):
             n_seconds = int(np.sum(in_bin))
+            # % of this night's N2 time spent in this 30° phase slice
             occ_pct[bin_idx] = 100.0 * n_seconds / total_seconds
             if n_seconds == 0:
                 continue
 
-            # Normalize by seconds spent in this phase slice so uneven N2 time cannot bias the rate
+            # Mean ΔHR (bpm) in this slice
             dhr_bin[bin_idx] = float(np.mean(dhr[in_bin]))
+            # Occupancy-normalized spindle rate = (spindle seconds in slice) / (total N2 seconds in slice)
             bin_spindle_rate = float(np.mean(has_sp[in_bin]))
             sp_rel_pct[bin_idx] = 100.0 * (bin_spindle_rate - base_sp) / base_sp
+            # Average C3 sigma power (uV^2) in this slice, expressed as % change vs. night mean
             bin_sigma = float(np.mean(sigma[in_bin]))
             sig_rel_pct[bin_idx] = 100.0 * (bin_sigma - base_sig) / base_sig
 
-        # Single-number per-night summary: HR-Peak half (|phase| < 90°) minus Low-HR half
+        # Step 4: Compute single-number per-night effect: HR-Peak half (|phase| < 90°) minus Low-HR half
+        # Positive = more spindles during high HR; Negative = more spindles during low HR
         in_peak_half = np.abs(phase_rad) < (np.pi / 2.0)
         in_low_half = ~in_peak_half
         obs_half_diff = (
             100.0 * (float(np.mean(has_sp[in_peak_half])) - float(np.mean(has_sp[in_low_half]))) / base_sp
         )
 
-        # Circular-shift surrogate: shift the spindle train by >= min_shift_s while holding
-        # the cardiac phase fixed, preserving autocorrelation in both signals
+        # Step 5: Run 200 circular-shift surrogates to measure what happens by pure chance
+        # We shift the spindle 0/1 train by at least `min_shift_s` seconds while keeping HR phase fixed
         n_len = len(has_sp)
         lo = max(1, min(min_shift_s, n_len // 4))
         hi = n_len - lo
@@ -189,6 +201,7 @@ def compute_band_phase_summary(
                 100.0 * (float(np.mean(hs[in_peak_half])) - float(np.mean(hs[in_low_half]))) / base_sp
             )
 
+        # Two-sided empirical p-value: fraction of chance shifts with |Peak-Low| >= |observed|
         p_surr = float((1 + np.sum(np.abs(null_half_diffs) >= abs(obs_half_diff))) / (n_surrogates + 1))
         night_effects.append(
             NightPhaseEffect(
@@ -205,7 +218,7 @@ def compute_band_phase_summary(
         sig_rows.append(sig_rel_pct)
         surr_rows.append(rec_null)
 
-    # Stack across all 14 recordings and take the group median at each surrogate iteration
+    # Step 6: Aggregate across all 14 nights (median, IQR, 95% chance band, and Wilcoxon signed-rank test)
     dhr_matrix = np.vstack(dhr_rows)
     sp_matrix = np.vstack(sp_rows)
     sig_matrix = np.vstack(sig_rows)
@@ -213,6 +226,7 @@ def compute_band_phase_summary(
     grp_null = np.nanmedian(np.stack(surr_rows, axis=0), axis=0)
 
     night_diffs = np.array([e.peak_minus_low_pct for e in night_effects], dtype=float)
+    # Wilcoxon signed-rank test checks whether the 14 per-night Peak-minus-Low differences differ from 0
     wilcoxon_p = float(wilcoxon(night_diffs).pvalue) if len(night_diffs) >= 2 and np.any(night_diffs != 0) else np.nan
 
     return {
@@ -276,7 +290,7 @@ def plot_slow_ecg_phase_figure1(
     c_sp = "#1f77b4"   # blue: spindle rate (% vs. N2 mean)
     c_sig = "#d95f02"  # orange: C3 sigma power (% vs. N2 mean)
 
-    # Use two stacked GridSpecs so Rows 1–2 sit close together while Row 3 gets clean breathing room
+    # Step 1: Set up 3-row x 2-column figure layout (Row 1: HR wave, Row 2: Spindle %, Row 3: 14-night proof)
     fig = plt.figure(figsize=(12.8, 8.6))
     gs_outer = fig.add_gridspec(2, 1, height_ratios=[2.95, 1.15], hspace=0.34)
     gs_top = gs_outer[0].subgridspec(2, 2, height_ratios=[0.85, 2.05], hspace=0.12, wspace=0.18)
@@ -323,7 +337,7 @@ def plot_slow_ecg_phase_figure1(
         _, null_lo = _wrap_circular(deg, np.asarray(data["null_q025"], dtype=float))
         _, null_hi = _wrap_circular(deg, np.asarray(data["null_q975"], dtype=float))
 
-        # --- Row 1: Heart-rate wave reference (bpm) ---
+        # Step 2: Row 1 — Heart-rate wave reference (bpm) showing Low HR (-180°) vs. HR Peak (0°)
         ax_hr.axhline(0.0, color="0.65", linewidth=0.9, zorder=1)
         ax_hr.axvline(0.0, color="0.35", linestyle="--", linewidth=1.0, zorder=2)
         ax_hr.fill_between(x_w, dhr_lo, dhr_hi, color=c_hr, alpha=0.18, linewidth=0.0, zorder=2)
@@ -333,7 +347,7 @@ def plot_slow_ecg_phase_figure1(
         ax_hr.spines[["top", "right"]].set_visible(False)
         plt.setp(ax_hr.get_xticklabels(), visible=False)
 
-        # --- Row 2: Spindle rate & C3 sigma power curves ---
+        # Step 3: Row 2 — Spindle rate & C3 sigma power % change vs. 95% chance band
         ax_mod.axhline(0.0, color="0.45", linewidth=1.0, zorder=1)
         ax_mod.axvline(0.0, color="0.35", linestyle="--", linewidth=1.0, zorder=2)
         ax_mod.fill_between(x_w, null_lo, null_hi, color="0.82", alpha=0.58, linewidth=0.0, zorder=1)
@@ -431,7 +445,7 @@ def plot_slow_ecg_phase_figure1(
             plt.setp(ax_hr.get_yticklabels(), visible=False)
             plt.setp(ax_mod.get_yticklabels(), visible=False)
 
-        # --- Row 3: 14-night per-subject proof strip (HR-Peak half minus Low-HR half) ---
+        # Step 4: Row 3 — 14-night per-subject proof strip (HR-Peak half minus Low-HR half)
         effects: list[NightPhaseEffect] = list(data["night_effects"])  # type: ignore[arg-type]
         med_diff = float(data["peak_low_med"])
         q25_diff = float(data["peak_low_q25"])

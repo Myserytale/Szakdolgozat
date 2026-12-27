@@ -269,12 +269,12 @@ def _detect_channel_events(
     clean_hypno = np.asarray(hypnogram, dtype=np.int16).copy()
     clean_hypno[art_col != 0] = -1
 
-    # 1. Slow-oscillation bandpass (0.3-1.5 Hz), derivative (uV/s), and Hilbert phase
+    # Step 1: Compute 0.3–1.5 Hz slow-oscillation bandpass, slope (uV/s), and Hilbert phase (rad)
     so_sig = _bandpass_sos(signal, fs_f, SO_BAND_HZ, order=4)
     so_slope = np.gradient(so_sig, 1.0 / fs_f)
     so_phase = np.angle(hilbert(so_sig))
 
-    # 2. YASA slow waves
+    # Step 2: Detect clean YASA slow waves and extract steepest negative/positive slopes
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         sw_res = yasa.sw_detect(
@@ -339,7 +339,7 @@ def _detect_channel_events(
 
     sw_df = pd.DataFrame(sw_rows, columns=SLOW_WAVES_COLUMNS)
 
-    # 3. YASA spindles (freq_broad=(4, 30) so slow waves do not veto coupled spindles)
+    # Step 3: Detect YASA spindles (freq_broad=(4, 30)) and match to overlapping slow waves
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         sp_res = yasa.spindles_detect(
@@ -444,7 +444,7 @@ def _build_cardiac_timeseries_1s(
     rr_ms = beats_morph_df["RR_ms"].to_numpy(dtype=np.float64)
     n_beats = len(r_peak_s)
 
-    # 1. Beat-level Kubios artifact/ectopic validity flag (non-iterative so indices match r_peak_s)
+    # Step 1: Flag physiologically implausible or Kubios-ectopic/missed/extra beats as invalid
     is_valid = np.isfinite(rr_ms) & (rr_ms >= 300.0) & (rr_ms <= 2000.0)
     if n_beats >= 5:
         peaks_samp = np.rint(r_peak_s * fs_ecg).astype(np.int64)
@@ -462,7 +462,7 @@ def _build_cardiac_timeseries_1s(
             if bad_idx:
                 is_valid[list(bad_idx)] = False
 
-    # 2. Clean 4 Hz tachogram via iterative Kubios correction
+    # Step 2: Build clean 4 Hz HR/RR tachogram via iterative Kubios peak correction
     fs_grid = 4.0
     tach = extract_tachogram_from_beats(
         beats_morph_df[["R_peak_s"]],
@@ -477,13 +477,13 @@ def _build_cardiac_timeseries_1s(
     rr_4hz = tach["rr_ms"]
     valid_4hz = tach["valid_grid_mask"]
 
-    # 3. Sliding-window HF-HRV (0.15-0.40 Hz, Parseval power in ms^2) on 4 Hz RR series
+    # Step 3: Compute 0.15–0.40 Hz HF-HRV power (60 s and 150 s windows) on 4 Hz RR series
     rr_filled, rr_valid_filt = _interpolate_short_gaps(rr_4hz, max_gap_samples=int(5 * fs_grid))
     rr_hf_bp = _bandpass_sos(rr_filled, fs_grid, HF_HRV_BAND_HZ, order=4)
     hf_1m_4hz = _sliding_window_power(rr_hf_bp, rr_valid_filt, win_samples=int(60 * fs_grid))
     hf_2_5m_4hz = _sliding_window_power(rr_hf_bp, rr_valid_filt, win_samples=int(150 * fs_grid))
 
-    # 4. Aggregate 4 Hz cardiac grids to 1 s bins [t, t+1)
+    # Step 4: Average 4 Hz HR and HF-HRV arrays down into 1-second bins [t, t+1)
     n4 = n_sec * int(fs_grid)
     ihr_4hz = ihr_4hz[:n4].reshape(n_sec, int(fs_grid))
     hf_1m_4hz = hf_1m_4hz[:n4].reshape(n_sec, int(fs_grid))
@@ -495,7 +495,7 @@ def _build_cardiac_timeseries_1s(
         hf_1m_1s = np.nanmean(hf_1m_4hz, axis=1)
         hf_2_5m_1s = np.nanmean(hf_2_5m_4hz, axis=1)
 
-    # 5. 1 s HR derivative (dHR/dt in bpm/s) over contiguous valid runs
+    # Step 5: Compute 1 s HR derivative (dHR/dt in bpm/s) over contiguous valid runs
     dhr_dt_1s = np.full(n_sec, np.nan, dtype=np.float64)
     hr_finite = np.isfinite(hr_1s)
     if np.sum(hr_finite) >= 2:
@@ -505,7 +505,7 @@ def _build_cardiac_timeseries_1s(
             if e - s >= 2:
                 dhr_dt_1s[s:e] = np.gradient(hr_1s[s:e], 1.0)
 
-    # 6. Infraslow (~0.02 Hz: 0.01-0.04 Hz) and ULF (0.3-3 mHz) oscillations on 1 Hz HR
+    # Step 6: Extract Hilbert phase & power for ~50 s ISO (0.01–0.04 Hz) and 5–55 min ULF (0.3–3 mHz)
     iso_power_1s = np.full(n_sec, np.nan, dtype=np.float64)
     iso_phase_1s = np.full(n_sec, np.nan, dtype=np.float64)
     ulf_phase_1s = np.full(n_sec, np.nan, dtype=np.float64)
@@ -557,12 +557,12 @@ def _build_timeseries_1s_df(
     hyp = np.asarray(hypnogram[:n_samp], dtype=np.int16)
     art = np.asarray(c3_art[:n_samp], dtype=np.int8)
 
-    # Sleep stage at center of each 1 s bin
+    # Step 1: Sample sleep stage at the midpoint of each 1-second bin
     center_idx = np.arange(n_sec, dtype=np.int64) * fs + (fs // 2)
     stage_codes = hyp[center_idx]
     stage_labels = [STAGE_NAMES.get(int(c), str(int(c))) for c in stage_codes]
 
-    # C3 11-16 Hz sigma band power (uV^2) and continuous spindle probability (0..1)
+    # Step 2: Compute 1 s C3 sigma band power (11–16 Hz, uV^2) and logistic spindle probability (0..1)
     sigma_bp = _bandpass_sos(sig, float(fs), SIGMA_BAND_HZ, order=4)
     sigma_env = np.abs(hilbert(sigma_bp))
     art_bin = np.any(art.reshape(n_sec, fs) != 0, axis=1)
@@ -585,7 +585,7 @@ def _build_timeseries_1s_df(
     else:
         spindle_prob_1s = np.full(n_sec, np.nan, dtype=np.float64)
 
-    # Binary spindle & coupled-spindle overlap flags per 1 s bin
+    # Step 3: Mark 1 s bins overlapped by discrete spindles (`has_spindle`) and coupled spindles
     has_sp = np.zeros(n_sec, dtype=np.int8)
     has_cpl = np.zeros(n_sec, dtype=np.int8)
     if not c3_spindles_df.empty:
@@ -600,7 +600,7 @@ def _build_timeseries_1s_df(
                 if cpl:
                     has_cpl[b0:b1] = 1
 
-    # Slow-wave count per 1 s bin (by neg_peak_s)
+    # Step 4: Count slow-wave negative peaks falling in each 1 s bin
     sw_count_1s = np.zeros(n_sec, dtype=np.int16)
     if not c3_sw_df.empty:
         neg_bins = np.floor(c3_sw_df["neg_peak_s"].to_numpy(dtype=np.float64)).astype(np.int64)
@@ -774,14 +774,14 @@ def build_for_recording(
     if not overwrite and all(p.exists() for p in out_paths.values()):
         return {"recording_id": recording_id, "skipped": True}
 
-    # Ensure ecg_morphology_csv exists for this recording so R_peak_s & 12 durations match bit-for-bit
+    # Step 1: Load beat morphology CSV (R_peak_s + 12 ECG durations)
     morph_csv = ECG_MORPHOLOGY_CSV_DIR / f"{recording_id}.csv"
     if not morph_csv.exists():
         export_ecg_morphology_for_recording(edf_name, overwrite=True, quiet=True)
     morph_usecols = ["R_peak_s", "sleep_stage", "stage_code", "RR_ms", *ECG_DURATION_COLS]
     beats_morph_df = pd.read_csv(morph_csv, usecols=morph_usecols)
 
-    # Load all target EEG channels + hypnogram/artifacts and fix negative-up EDF polarity
+    # Step 2: Load all target EEG channels + hypnogram/artifacts and fix negative-up EDF polarity
     signals, fs, hypnogram, artefacts, art_idx_map = load_multichannel_recording(
         edf_name, channels=ch_list
     )
@@ -790,7 +790,7 @@ def build_for_recording(
         sig_arr = np.asarray(signals[ch], dtype=np.float64)
         signals[ch] = -sig_arr if ch in inverted else sig_arr
 
-    # Detect slow waves, spindles, and per-channel SO-spindle coupling across all 12 EEG channels
+    # Step 3: Detect slow waves, spindles, and SO-spindle coupling across all 12 EEG channels
     sw_dfs: list[pd.DataFrame] = []
     sp_dfs: list[pd.DataFrame] = []
     c3_sw_df = pd.DataFrame(columns=SLOW_WAVES_COLUMNS)
@@ -824,7 +824,7 @@ def build_for_recording(
         else pd.DataFrame(columns=SPINDLES_COLUMNS)
     )
 
-    # Build 1 s, 5 s, 10 s cardiac + C3 EEG uniform timeseries
+    # Step 4: Build 1 s, 5 s, and 10 s cardiac + C3 EEG uniform timeseries grids
     duration_s = len(hypnogram) / float(fs)
     cardiac_1s, is_valid = _build_cardiac_timeseries_1s(
         beats_morph_df=beats_morph_df,
@@ -845,7 +845,7 @@ def build_for_recording(
     ts_5s_df = _aggregate_timeseries(ts_1s_df, bin_sec=5)
     ts_10s_df = _aggregate_timeseries(ts_1s_df, bin_sec=10)
 
-    # Build slimmed beats table with 12 ECG durations + local cardiac state
+    # Step 5: Build slimmed beats table and write all 6 per-recording CSVs
     beats_df = _build_beats_df(
         beats_morph_df=beats_morph_df,
         is_valid=is_valid,

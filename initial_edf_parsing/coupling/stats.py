@@ -92,13 +92,15 @@ def label_n2_bouts(df: pd.DataFrame, stage_code: int = 2) -> pd.DataFrame:
         Filtered copy containing only rows in `stage_code`, each labeled with a unique
         contiguous `bout_id` integer (resets whenever stage or recording changes).
     """
+    # Step 1: Sort chronologically within each recording so contiguous bouts are adjacent
     sorted_df = df.sort_values(["recording_id", "t_start_s"]).reset_index(drop=True)
+    # Step 2: Mark target sleep stage rows and increment bout_id whenever stage or recording changes
     is_stage = sorted_df["stage_code"] == stage_code
-    # A new bout starts whenever we enter/leave `stage_code` or cross into a new recording
     bout_change = is_stage.ne(is_stage.shift(1)) | sorted_df["recording_id"].ne(
         sorted_df["recording_id"].shift(1)
     )
     sorted_df["bout_id"] = bout_change.cumsum()
+    # Step 3: Return only rows belonging to the target stage
     return sorted_df.loc[is_stage].copy()
 
 
@@ -127,10 +129,11 @@ def load_n2_bouts(
     pd.DataFrame
         Filtered N2 bout table with `bout_id` column.
     """
+    # Step 1: Load the uniform timeseries CSV and label contiguous N2 bouts
     ts_path = COUPLING_DATASET_DIR / f"timeseries_{bin_sec}s.csv"
     df = pd.read_csv(ts_path, usecols=list(usecols) if usecols is not None else None)
     n2 = label_n2_bouts(df, stage_code=stage_code)
-    # Convert minimum duration in seconds to minimum bin count (rounding up)
+    # Step 2: Keep only bouts at least `min_bout_sec` long (converted to bin count)
     min_bins = max(int(np.ceil(min_bout_sec / bin_sec)), 1)
     bout_sizes = n2.groupby("bout_id")["bout_id"].transform("size")
     return n2.loc[bout_sizes >= min_bins].copy()
@@ -162,7 +165,9 @@ def detrend_bout_zscore(
         Z-scored residuals (0.0 at NaN positions) + boolean valid mask, or None if too few
         valid samples or near-zero variance.
     """
+    # Step 1: Identify finite samples (True = valid, False = NaN/artifact gap)
     valid = np.isfinite(arr)
+    # Step 2: Remove slow trend (either straight-line fit or centered rolling mean)
     if method == "linear":
         if int(np.sum(valid)) < min_valid:
             return None
@@ -188,6 +193,7 @@ def detrend_bout_zscore(
     else:
         raise ValueError(f"Unknown detrend method: {method!r}")
 
+    # Step 3: Z-score the residuals (mean 0, SD 1) and zero-fill NaN positions
     sd = float(np.std(resid))
     if sd <= 1e-9:
         return None
@@ -251,11 +257,13 @@ def pooled_bout_ccf(
     CCFResult
         Pooled Pearson correlation at each lag and median contributing pair count.
     """
+    # Step 1: Accumulate numerator (sum of x*y) and denominators (sum of x^2, y^2) across all bouts
     num = np.zeros(len(lags), dtype=float)
     ss_x = np.zeros(len(lags), dtype=float)
     ss_y = np.zeros(len(lags), dtype=float)
     n_pairs = np.zeros(len(lags), dtype=int)
 
+    # Step 2: Slide each bout by every lag and sum over jointly valid (non-NaN) timepoints
     for bout in prepared_bouts:
         n_len = len(bout.eeg_values)
         for li, lag in enumerate(lags):
@@ -289,6 +297,7 @@ def pooled_bout_ccf(
             ss_y[li] += float(np.dot(yv, yv))
             n_pairs[li] += cnt
 
+    # Step 3: Normalize pooled cross-products into Pearson correlation r(lag) in [-1, +1]
     denom = np.sqrt(ss_x * ss_y)
     with np.errstate(divide="ignore", invalid="ignore"):
         r = np.where((denom > 1e-12) & (n_pairs >= min_total_pairs), num / denom, np.nan)

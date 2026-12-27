@@ -116,10 +116,11 @@ def detect_custom_spindles_bridged(
         exclusive), `dur` (float s), and (if `compute_spectral`) `peak_amp` (µV)
         and `freq` (Hz).
     """
-    # Default detection region to clean N2 if no broader stage mask was provided.
+    # Step 1: Choose which samples are eligible for spindle detection (defaults to clean N2).
     if detect_mask is None:
         detect_mask = is_n2
 
+    # Step 2: Bandpass-filter the EEG to the 11-16 Hz spindle band and compute its amplitude envelope.
     # 4th-order Butterworth bandpass in second-order sections (SOS) for numerical
     # stability, applied forward-backward (`sosfiltfilt`) for zero phase distortion.
     if sigma is None:
@@ -130,6 +131,7 @@ def detect_custom_spindles_bridged(
     if envelope is None:
         envelope = np.abs(hilbert(sigma))
 
+    # Step 3: Compute baseline envelope mean/SD on clean N2 and set entry + peak thresholds.
     # Compute baseline statistics strictly on clean N2 samples so wake/artifact
     # bursts do not bias the spindle threshold.
     env_mean = float(np.mean(envelope[is_n2]))
@@ -143,15 +145,15 @@ def detect_custom_spindles_bridged(
     min_samples = int(duration[0] * fs)
     max_samples = int(duration[1] * fs)
 
-    # Find contiguous runs where the envelope exceeds `thresh` inside `detect_mask`,
-    # discarding tiny noise spikes shorter than `min_part_samples`.
+    # Step 4: Find contiguous islands where the envelope stays above the base threshold.
+    # Discard tiny noise spikes shorter than `min_part_samples`.
     raw_segments = contiguous_runs(
         (envelope > thresh) & detect_mask, min_len=max(1, min_part_samples)
     )
 
-    # Dip-bridging pass: merge adjacent islands separated by a brief sub-threshold
-    # dip (<= max_dip_samples) if the gap stays inside `detect_mask` and at least
-    # one side reaches the stricter `high_thresh` peak criterion.
+    # Step 5: Bridge brief sub-threshold dips when at least one side has a strong peak.
+    # Merge adjacent islands separated by <= max_dip_samples if the gap stays inside
+    # `detect_mask` and either side reaches the stricter `high_thresh` peak criterion.
     if max_dip_samples > 0:
         merged_segments: list[tuple[int, int]] = []
         for span in raw_segments:
@@ -170,6 +172,7 @@ def detect_custom_spindles_bridged(
     else:
         merged_segments = [(span.start, span.end) for span in raw_segments]
 
+    # Step 6: Filter by allowed duration (0.5-2.5 s) and measure peak amplitude & frequency.
     # Precompute FFT frequency grid (4 s zero-padded -> 0.25 Hz bin spacing) and
     # boolean mask restricting peak-frequency search to `freq_range`.
     if compute_spectral:
@@ -265,6 +268,7 @@ def detect_yasa_spindles(
         List of spindle dicts with keys `start` (int sample), `end` (int sample),
         `dur` (float s), `peak_amp` (float µV), and `freq` (float Hz).
     """
+    # Step 1: Build an artifact-masked hypnogram (-1 tells YASA to ignore those samples).
     # YASA expects `include` as a tuple of integer stage codes.
     include = (stage_code,) if isinstance(stage_code, int) else tuple(stage_code)
     # Copy hypnogram and mark artifacted samples as -1 so YASA ignores them when
@@ -272,6 +276,7 @@ def detect_yasa_spindles(
     clean_hypno = np.asarray(hypnogram, dtype=np.int16).copy()
     clean_hypno[artefacts[:, art_idx] != 0] = -1
 
+    # Step 2: Run YASA's built-in spindle detector and extract the summary table.
     sp = yasa.spindles_detect(
         signal,
         fs,
@@ -282,6 +287,7 @@ def detect_yasa_spindles(
     )
     df = sp.summary() if sp is not None else None
 
+    # Step 3: Convert each YASA row from seconds to sample indices and double-check for artifacts.
     spindles = []
     if df is not None and len(df) > 0:
         for _, row in df.iterrows():
@@ -426,7 +432,9 @@ def annotate_multichannel_coincidence(
     list[dict]
         Shallow copies of `target_spindles` with added `"n_channels": int` field.
     """
+    # Step 1: Build a sample-by-sample count of how many channels have an active spindle.
     coincidence_count = compute_coincidence_mask(spindles_by_channel, n_samples)
+    # Step 2: For each target spindle, record the peak simultaneous channel count in [s, e).
     annotated = []
     for sp in target_spindles:
         s, e = sp["start"], sp["end"]
@@ -479,9 +487,11 @@ def save_spindles_csv(
     Converts sample indices `start` / `end` to seconds (`start / fs`, `end / fs`)
     and looks up the sleep stage label at spindle onset (`hypnogram[sp["start"]]`).
     """
+    # Step 1: Ensure the output folder exists before writing.
     csv_path = Path(csv_path)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
 
+    # Step 2: Write header and convert each spindle's sample indices to seconds + stage label.
     with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(CSV_COLUMNS)
@@ -526,6 +536,7 @@ def load_spindles_csv(
         Spindle dicts with `start`, `end` (int samples), `dur` (s), `peak_amp` (µV),
         `freq` (Hz), `stage` (str), and `n_channels` (int).
     """
+    # Step 1: Return early if the CSV file does not exist on disk.
     csv_path = Path(csv_path)
     if not csv_path.exists():
         return []
@@ -533,6 +544,7 @@ def load_spindles_csv(
     stage_filter = set(allowed_stages) if allowed_stages is not None else None
     spindles: list[dict] = []
 
+    # Step 2: Stream CSV rows, filter by sleep stage and minimum channel count, and convert s -> samples.
     with open(csv_path, "r", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:

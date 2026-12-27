@@ -62,6 +62,7 @@ def plot_hr_panel(
         show_simpson: If True, also display the pooled raw Spearman rho to
             illustrate Simpson's paradox across participants.
     """
+    # Step 1: Plot each participant's scatter points, OLS regression line, and Spearman rho
     stats = []
     # Plot scatter + OLS regression line + Spearman rho separately for each participant
     for subj, color in SUBJECT_COLORS.items():
@@ -74,6 +75,7 @@ def plot_hr_panel(
         r_sp, _ = spearmanr(x, y)
         stats.append(f"{subj}: ρ = {r_sp:+.2f}")
 
+    # Step 2: Compute within-subject z-scored Pearson r (and pooled raw rho if requested)
     # Z-score within each participant to remove baseline HR/density differences
     vz = df_n2.groupby("subject")[["mean_hr_bpm", y_col]].transform(safe_zscore).dropna()
     r_z, _ = pearsonr(vz["mean_hr_bpm"], vz[y_col])
@@ -83,6 +85,7 @@ def plot_hr_panel(
         r_raw, _ = spearmanr(df_n2["mean_hr_bpm"], df_n2[y_col])
         stats.append(f"Pooled raw ρ = {r_raw:+.2f} (Simpson's)")
 
+    # Step 3: Add headroom and render the statistics summary box and axes labels
     # Add 25% vertical headroom so the stats annotation box does not overlap points
     ymin, ymax = ax.get_ylim()
     ax.set_ylim(min(-0.3, ymin), ymax + 0.25 * (ymax - ymin))
@@ -105,10 +108,11 @@ def plot_hr_panel(
 
 def main() -> None:
     """Align N2 ECG segments with YASA spindles and render the 2x2 correlation figure."""
+    # Step 1: Load usable ECG segments aligned with YASA spindles and filter to Stage N2
     df_n2 = align_ecg_segments_with_spindles().query("hypno == 2").copy()
     print(f"Aligned N2 segments: n={len(df_n2)} (fast={int(df_n2['fast_count'].sum())}, slow={int(df_n2['slow_count'].sum())})")
 
-    # 2. Plot 2x2 diagnostic grid
+    # Step 2: Render Panels A & B (N2 Mean HR vs. fast and slow spindle density)
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.5))
     ax_fast, ax_slow, ax_hf, ax_fd = axes.ravel()
     plot_hr_panel(
@@ -127,7 +131,7 @@ def main() -> None:
         f"B. N2 Mean HR vs. Slow (<{FAST_CUTOFF_HZ:.0f} Hz) Spindles",
     )
 
-    # Panel C: Within-subject z(log10 HF Power) vs z(Fast/Slow Spindle Density)
+    # Step 3: Render Panel C (within-subject z(log10 HF Power) vs. z(spindle density))
     z_df = df_n2.groupby("subject")[["log10_hf_power", "fast_density", "slow_density"]].transform(safe_zscore).dropna()
     hf_stats = []
     for band, col, label in [
@@ -160,7 +164,7 @@ def main() -> None:
     ax_hf.grid(True, ls="--", alpha=0.3)
     ax_hf.legend(loc="upper right", fontsize=8.2, framealpha=0.9)
 
-    # Panel D: Forced Desynchrony Trajectory (SP2 -> SP8)
+    # Step 4: Render Panel D (forced-desynchrony episode trajectory SP2 -> SP8) and save PNG
     # Highlight SP5 (mid-protocol circadian nadir / peak desynchrony)
     ax_fd.axvspan(4.75, 5.25, color="#e0e0e0", alpha=0.45, zorder=0, label="SP5 (mid-protocol)")
     ep_rows = []

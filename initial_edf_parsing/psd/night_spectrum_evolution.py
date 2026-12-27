@@ -57,10 +57,11 @@ def compute_night_spectrogram(
         `'t_hours'`, `'hyp_epochs'`, `'Sxx_interp'` (uV^2/Hz, shape `(n_epochs, n_freqs)`),
         `'valid_spec'`, and `'interp_valid'`.
     """
+    # Step 1: Load 256 Hz EEG channel (uV), hypnogram, and channel-specific artifact flags
     signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
     art_mask = artefacts[:, art_idx] != 0
 
-    # Trim recording to [Lights-Off, Lights-On] sleep window
+    # Step 2: Trim signal, hypnogram, and artifact mask to [Lights-Off, Lights-On] sleep window
     stem = Path(edf_name).stem
     off_s, on_s = get_sleep_window_sec(stem)
     first_sample = max(0, int(round(off_s * fs)))
@@ -79,7 +80,7 @@ def compute_night_spectrogram(
     Sxx_spec = np.full((n_epochs, len(freqs)), np.nan, dtype=np.float64)
     hyp_epochs = hypnogram[: n_epochs * epoch_len : epoch_len]
 
-    # Average only artifact-free 4 s sub-windows within each 30 s epoch
+    # Step 3: Within each 30 s epoch, average Welch PSDs across only artifact-free 4 s sub-windows
     for ep in range(n_epochs):
         s = ep * epoch_len
         e = s + epoch_len
@@ -100,7 +101,7 @@ def compute_night_spectrogram(
         if sub_psds:
             Sxx_spec[ep] = np.mean(sub_psds, axis=0)
 
-    # Interpolate only brief <= 2-epoch (<= 60 s) gaps; leave extended artifact blocks as NaN
+    # Step 4: Interpolate only brief <= 2-epoch (<= 60 s) gaps; leave extended artifact blocks as NaN
     valid_spec = ~np.isnan(Sxx_spec[:, 0])
     Sxx_interp = interpolate_short_gaps(Sxx_spec, valid_spec, max_gap=max_interp_gap_epochs)
     interp_valid = ~np.isnan(Sxx_interp[:, 0])
@@ -122,6 +123,7 @@ def compute_night_spectrogram(
 
 def main() -> None:
     """Computes full-night spectrogram, loads CSV slow waves/spindles, and renders 4-row figure."""
+    # Step 1: Compute full-night 30 s Welch spectrogram for BB0008_SP3 (C3)
     edf_name = "BB0008_SP3.edf"
     channel = "C3"
     epoch_sec = 30
@@ -155,6 +157,7 @@ def main() -> None:
         f"{n_masked_long} extended artifact epochs masked."
     )
 
+    # Step 2: Load pre-exported YASA slow waves (0.3-1.5 Hz) and compute 2.5-min smoothed rate (/min)
     print("Loading YASA slow waves and sleep spindles from CSV...")
     export_slow_waves_for_recording(edf_name, channel=channel, overwrite=False)
     sw_df = load_slow_wave_df(SLOW_WAVES_CSV_DIR / f"{spec['stem']}.csv", off_s, on_s)
@@ -163,8 +166,10 @@ def main() -> None:
         sw_ep = np.floor(sw_df["mid_rel_s"].to_numpy(float) / epoch_sec).astype(int)
         sw_ep = sw_ep[(sw_ep >= 0) & (sw_ep < n_epochs)]
         np.add.at(sw_counts, sw_ep, 1.0)
+    # Convert 30 s epoch counts to events/min (* 2) and smooth over 5 epochs (2.5 min)
     slow_wave_smooth = rolling_nanmean(sw_counts * (60.0 / epoch_sec), win=5)
 
+    # Step 3: Load pre-exported YASA spindles (11-16 Hz) and compute 2.5-min smoothed rate (/min)
     export_spindles_for_recording(edf_name, channel=channel, overwrite=False)
     yasa_spindles = load_yasa_spindles_csv(edf_name, fs, allowed_stages={"N2", "N3", "N4"})
 
@@ -190,7 +195,7 @@ def main() -> None:
 
     mid_hour = float(t_hours[n_epochs // 2])
 
-    # 4-Row Visualization
+    # Step 4: Build 4-row figure (Hypnogram, dB Spectrogram, SW vs Spindle Rate, Spindle Raster)
     fig = plt.figure(figsize=(14, 10.8))
     gs = fig.add_gridspec(4, 1, height_ratios=[0.85, 1.70, 1.30, 1.45], hspace=0.34)
 

@@ -78,12 +78,12 @@ def detect_yasa_slow_waves(
     Returns:
         DataFrame of artifact-free slow waves with `BASE_CSV_COLUMNS` (plus optional coupling columns).
     """
+    # Step 1: Mask artifact samples as -1 in a copy of the hypnogram so YASA excludes them
     include = (stage_code,) if isinstance(stage_code, int) else tuple(stage_code)
-    # Mask artifact samples as -1 in a copy of the hypnogram so YASA excludes them from detection
     clean_hypno = np.asarray(hypnogram, dtype=np.int16).copy()
     clean_hypno[artefacts[:, art_idx] != 0] = -1
 
-    # Suppress YASA internal divide-by-zero warnings when a stage has few/flat samples
+    # Step 2: Run YASA slow-wave detector (0.3-1.5 Hz), suppressing internal divide-by-zero warnings
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
@@ -108,7 +108,7 @@ def detect_yasa_slow_waves(
     if df is None or df.empty:
         return pd.DataFrame(columns=BASE_CSV_COLUMNS)
 
-    # Keep only events whose full [Start, End] span is artifact-free (zero artifact flags)
+    # Step 3: Keep only events whose full [Start, End] span is artifact-free (zero artifact flags)
     clean_idx = []
     n_samples = len(artefacts)
     for idx, row in df.iterrows():
@@ -121,7 +121,7 @@ def detect_yasa_slow_waves(
     if df.empty:
         return pd.DataFrame(columns=BASE_CSV_COLUMNS)
 
-    # Map numeric R&K stage codes (2, 3, 4) to human-readable labels ("N2", "N3", "N4")
+    # Step 4: Map numeric R&K stage codes (2, 3, 4) to human-readable labels ("N2", "N3", "N4")
     if "Stage" in df.columns:
         df["Stage"] = df["Stage"].astype(int)
         df["SleepStage"] = df["Stage"].map(STAGE_NAMES).fillna(df["Stage"].astype(str))
@@ -132,7 +132,7 @@ def detect_yasa_slow_waves(
     if "Channel" not in df.columns:
         df["Channel"] = channel
 
-    # Place canonical columns first, followed by any optional coupling columns (e.g. ndPAC, PhaseAtSigmaPeak)
+    # Step 5: Order canonical columns first, followed by any optional coupling columns
     extra_cols = [c for c in df.columns if c not in BASE_CSV_COLUMNS and c != "IdxChannel"]
     cols = [c for c in BASE_CSV_COLUMNS if c in df.columns] + extra_cols
     return df[cols].reset_index(drop=True)
@@ -148,15 +148,16 @@ def export_slow_waves_for_recording(
     quiet: bool = False,
 ) -> Path:
     """Runs YASA slow-wave detection on one recording and saves its event CSV."""
+    # Step 1: Build output CSV path and skip if overwrite=False and file already exists
     stem = Path(edf_name).stem
     SLOW_WAVES_CSV_DIR.mkdir(parents=True, exist_ok=True)
     out_csv = SLOW_WAVES_CSV_DIR / f"{stem}.csv"
-    # Skip expensive EDF loading/detection if the CSV already exists and overwrite=False
     if not overwrite and out_csv.exists():
         return out_csv
 
-    # Load 256 Hz EEG channel (uV), hypnogram, and channel-specific artifact flags
+    # Step 2: Load 256 Hz EEG channel (uV), hypnogram, and channel-specific artifact flags
     signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
+    # Step 3: Detect clean NREM slow waves and write CSV to outputs/slow_waves_csv/<stem>.csv
     df = detect_yasa_slow_waves(
         signal,
         fs,
@@ -168,7 +169,6 @@ def export_slow_waves_for_recording(
         freq_sw=freq_sw,
         coupling=coupling,
     )
-    # Write event table to outputs/slow_waves_csv/<stem>.csv
     df.to_csv(out_csv, index=False)
     if not quiet:
         print(

@@ -22,20 +22,10 @@
 
 ---
 
-## 3. Main Result — N2 Spindle/Sigma & ECG Heart-Rate Lagged Coupling
+## 3. Main Result — N2 Spindle-Burst Heart-Rate Wave & 14-Night Proof
 
 ![N2 Spindle/Sigma and ECG Heart-Rate Coupling Main Result](n2_spindle_hr_coupling_main.png)
 
 - **Script:** [`peri_spindle_hr.py`](../../../initial_edf_parsing/coupling/peri_spindle_hr.py)
-- **Data & Method:** Top panel (`A`): `6-minute` (`360 s`) uninterrupted N2 segment (`BB0008_SP6`, `6.25–6.35 h`, `1 s` raw & `10 s` smoothed ECG HR above `10 s` C3 `11–16 Hz` sigma power + `47` detected `C3` spindles, with dashed guides on the top `4` sigma bursts). Bottom panels (`B`, `C`): `14`-night median and IQR detrended lagged cross-correlations (`[-60 s, +60 s]`, `5 s` N2 bins in bouts `≥2 min`, `120 s` within-bout moving-average detrending) against matched 95% within-bout circular-shift null bands (`200` surrogates, shift `≥30 s`).
-- **What It Shows:** **Panel B (`5 s sigma × HR`):** Heart rate peaks synchronously at `0 s` (`r = +0.18`, `14/14` nights `p < 0.05`). **Panel C (`5 s sigma × dHR/dt`):** Heart rate accelerates before the burst (`-5 s`, `r = +0.05`, `14/14 > 0`) and brakes sharply immediately after (`+5 s`, `r = -0.13`, `14/14` nights `p < 0.05`).
-
----
-
-## 4. Methods & Robustness Check — Overnight Context, Sensitivity & Subject Consistency
-
-![N2 Spindle/Sigma and ECG Heart-Rate Coupling Robustness Check](n2_spindle_hr_coupling_robustness.png)
-
-- **Script:** [`peri_spindle_hr.py`](../../../initial_edf_parsing/coupling/peri_spindle_hr.py)
-- **Data & Method:** Companion robustness checks for Figure 3 across all `14` nights using `timeseries_10s.csv`, `timeseries_5s.csv`, and `spindles.csv`.
-- **What It Shows:** **Panel A:** Full-night macro trace (`BB0008_SP6`, `9.41 h`, `5.55 h` N2 shaded blue, `2,025` N2 `C3` spindles) highlighting the `6-min` N2 slice from Figure 3A. **Panel B:** 14-night median CCF sensitivity check confirming `5 s: sigma × HR` (`+0.18`), `5 s: spindle_prob × HR` (`+0.20`), and `10 s: sigma × HR` (`+0.20`) all trace the same `0 s` peak above the 95% null band. **Panel C:** Per-subject split confirming both `BB0008` (`7` nights: HR `+0.17`, `dHR/dt` `-0.09`) and `BB0009` (`7` nights: HR `+0.19`, `dHR/dt` `-0.16`) replicate the effect independently.
+- **Data & Method:** Top panel (`A`): `6-minute` (`360 s`) uninterrupted N2 segment (`BB0008_SP6`, `6.25–6.35 h`, `10 s` smoothed & `1 s` raw HR above `10 s` C3 `11–16 Hz` sigma power + `47` detected `C3` spindles). Bottom-left (`B`): event-locked `[-30 s, +30 s]` heart-rate waveform (`Δ bpm`, 14-night median & IQR) around `4,863` clean N2 C3 sigma bursts (`distance ≥ 20 s`, top quartile) against a `95%` circular-shift chance band (`200` shifts `≥ 30 s`). Bottom-right (`C`): per-night pre-burst rise (`−17 → 0 s`) and post-burst drop (`0 → +8 s`) in real `bpm` for all `14` nights (`BB0008` vs. `BB0009`).
+- **What It Shows:** Heart rate climbs into the spindle burst, peaks right at `+1 s` (`+0.89 bpm`), and drops sharply by `−1.5 bpm` over the next `~5–8 s` (`−0.59 bpm` at `+8 s`). Every single night in both participants replicates both the rise (`14/14 > 0`, median `+0.86 bpm`, `p = 0.0001`) and post-burst drop (`14/14 < 0`, median `−1.14 bpm`, `p = 0.0001`).

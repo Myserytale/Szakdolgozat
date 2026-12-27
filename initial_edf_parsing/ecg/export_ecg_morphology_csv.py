@@ -150,6 +150,7 @@ def detect_physiological_polarity(
     Returns:
         ``+1.0`` or ``-1.0`` multiplier to orient R/P/T waves upright.
     """
+    # Step 1: Define 60 s sampling windows and beat-aligned physiological masks
     n = len(ecg_detect)
     if n < 10 * fs:
         return 1.0
@@ -170,6 +171,7 @@ def detect_physiological_polarity(
     s_mask = (t_ms >= 8.0) & (t_ms <= 55.0)
     t1_mask = (t_ms >= 150.0) & (t_ms <= 310.0)
 
+    # Step 2: Build median beat for +1 and -1 polarities and score upright P, T, and Q-vs-S
     scores: dict[float, float] = {}
     for sign in (1.0, -1.0):
         beats: list[np.ndarray] = []
@@ -337,6 +339,7 @@ def _find_qrs_bounds(
     Returns:
         ``_QRSBounds`` if a valid 40–180 ms QRS complex is found, else ``None``.
     """
+    # Step 1: Find R-wave foot by walking backward from peak upstroke slope
     ms_to_samp = lambda ms: int(round(ms * fs_f / 1000.0))
     n_samples = len(sig_dia)
     s_8ms = ms_to_samp(8.0)
@@ -369,6 +372,7 @@ def _find_qrs_bounds(
     if r_height < 0.015:
         return None
 
+    # Step 2: Check optional Q-wave trough and walk backward to Q onset
     # Optional Q-wave trough check in [-55 ms, r_foot] requiring depth >= max(5 uV, 2.5% of R)
     q_lo = max(1, r - s_55ms)
     q_hi = min(r - s_8ms, r_foot + 3)
@@ -414,6 +418,7 @@ def _find_qrs_bounds(
                 qrs_on = q_on
                 q_dur_val = q_dur
 
+    # Step 3: Locate S-peak and walk forward along S upstroke to find J-point (QRS offset)
     # S-peak: minimum in [+8, +65] ms after R; J-point: walk forward until S-upstroke <= 10% max
     s_lo = r + s_8ms
     s_hi = min(n_samples - 2, r + s_65ms)
@@ -512,6 +517,7 @@ def _find_t_wave(
     fs_f: float,
 ) -> _TWaveResult | None:
     """Validate DWT T-wave boundaries with 15 Hz smoothed-signal fallback."""
+    # Step 1: Validate NeuroKit2 DWT T-wave boundaries when available and physiological
     ms_to_samp = lambda ms: int(round(ms * fs_f / 1000.0))
     n_samples = len(sig_sm)
     s_15ms = ms_to_samp(15.0)
@@ -547,6 +553,7 @@ def _find_t_wave(
             ):
                 return _TWaveResult(t_on=cand_on, t_pk=cand_pk, t_off=cand_off)
 
+    # Step 2: Fallback to 15 Hz smoothed-signal peak & slope walking when DWT T-wave fails
     next_r_lim = (next_r - s_180ms) if next_r is not None else (n_samples - 2)
     t_srch_lo = max(j_idx + s_80ms, r + s_150ms)
     t_srch_hi = min(r + s_450ms, next_r_lim, n_samples - s_60ms)
@@ -618,6 +625,7 @@ def _find_tp_and_u(
     Returns:
         ``(TP_mV, TP_dur_ms, U_mV, U_dur_ms)`` arrays of length ``len(rpeaks)``.
     """
+    # Step 1: Initialize TP and U-wave arrays across consecutive beat pairs
     ms_to_samp = lambda ms: int(round(ms * fs_f / 1000.0))
     n_beats = len(rpeaks)
     TP_mV = np.full(n_beats, np.nan, dtype=np.float64)
@@ -639,6 +647,7 @@ def _find_tp_and_u(
         if next_p_on < t_off_i or next_p_on >= rpeaks[i + 1]:
             continue
 
+        # Step 2: Measure TP duration and middle-60% median isoelectric level
         # TP segment spans from T_off of beat i to P_on of beat i+1
         TP_dur_ms[i] = (next_p_on - t_off_i) / fs_f * 1000.0
         span = next_p_on - t_off_i
@@ -649,6 +658,7 @@ def _find_tp_and_u(
                 np.median(sig_dia[t_off_i + pad : max(t_off_i + pad + 1, next_p_on - pad)])
             )
 
+        # Step 3: Detect post-T U-wave peak by prominence & width on 15 Hz smoothed ECG
         # Search for an interior U-wave peak 20–280 ms after T_off (before next P_on - 15 ms)
         u_lo = t_off_i + s_20ms
         u_hi = min(t_off_i + s_280ms, next_p_on - s_15ms)
@@ -700,6 +710,7 @@ def extract_ecg_morphology(
     tuple[pd.DataFrame, float]
         `(morphology_df, polarity)` where `polarity` is +1.0 or -1.0.
     """
+    # Step 1: Filter ECG (NeuroKit2 detection + 0.05–40 Hz diagnostic) and align polarity
     raw = np.asarray(ecg_raw, dtype=np.float64)
     n_samples = len(raw)
     if n_samples < 10 * fs:
@@ -723,6 +734,7 @@ def extract_ecg_morphology(
     dy = np.gradient(sig_dia)
     dy_sm = np.gradient(sig_sm)
 
+    # Step 2: Detect R-peaks and refine each peak to the exact apex on diagnostic ECG
     # Detect R-peaks on NeuroKit2 cleaned signal and refine to exact apex on sig_dia
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -740,6 +752,7 @@ def extract_ecg_morphology(
     rpeaks = np.unique(rp_refined)
     n_beats = len(rpeaks)
 
+    # Step 3: Delineate P and T waves via NeuroKit2 DWT in overlapping 30-min chunks
     # Delineate P and T boundaries via NeuroKit2 DWT in overlapping chunks to limit RAM
     p_on_nk = np.full(n_beats, np.nan, dtype=np.float64)
     p_pk_nk = np.full(n_beats, np.nan, dtype=np.float64)
@@ -786,6 +799,7 @@ def extract_ecg_morphology(
             mapped = _map_dwt_points_to_beats(waves.get(key), rp_local, side, max_d)
             dst[core_global] = mapped[core_mask] + float(w_start)
 
+    # Step 4: Loop over beats to extract QRS, P, T, ST, QT/QTc, and TP/U morphology
     # Pre-allocate output arrays
     P_mV = np.full(n_beats, np.nan, dtype=np.float64)
     PR_mV = np.full(n_beats, np.nan, dtype=np.float64)
@@ -902,6 +916,7 @@ def extract_ecg_morphology(
         sig_dia, sig_sm, rpeaks, valid_t_off, valid_p_on, T_mV, fs_f
     )
 
+    # Step 5: Attach hypnogram sleep stage at each R-peak and assemble output DataFrame
     hyp_idx = np.clip(rpeaks, 0, len(hypnogram) - 1)
     stage_codes = hypnogram[hyp_idx].astype(np.int16)
     stage_labels = [STAGE_NAMES.get(int(c), str(int(c))) for c in stage_codes]

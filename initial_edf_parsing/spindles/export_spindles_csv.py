@@ -87,6 +87,7 @@ def export_spindles_for_recording(
     Path
         Path to the written (or skipped) CSV file.
     """
+    # Step 1: Check whether an up-to-date CSV already exists when overwrite=False.
     out_csv = get_spindle_csv_path(edf_name)
     # Skip work if the target CSV already exists and meets the schema requirement.
     if (
@@ -96,6 +97,7 @@ def export_spindles_for_recording(
     ):
         return out_csv
 
+    # Step 2: Load EEG + hypnogram + artifacts and detect YASA spindles (12-ch or 1-ch).
     if multichannel:
         # Ensure the primary channel is included alongside the standard 12-channel montage.
         ch_list = list(EEG_CHANNELS)
@@ -136,6 +138,7 @@ def export_spindles_for_recording(
             freq_sp=freq_sp,
         )
 
+    # Step 3: Save the detected spindles (with `n_channels` column) to CSV and log a summary.
     save_spindles_csv(out_csv, spindles, fs, hypnogram)
     rel_path = out_csv.relative_to(SPINDLES_CSV_DIR.parent)
     if not quiet:
@@ -217,6 +220,7 @@ def export_all_recordings(
 
     Uses `ProcessPoolExecutor` when `workers > 1` and multiple EDFs are present.
     """
+    # Step 1: Build one picklable export task per EDF file in `DATA_DIR`.
     tasks = [
         SpindleExportTask(
             edf_name=edf_path.name,
@@ -229,6 +233,7 @@ def export_all_recordings(
         )
         for edf_path in edf_files
     ]
+    # Step 2: Run export sequentially or in parallel across worker processes.
     # Cap default worker pool at 6 processes to avoid excessive RAM usage across EDFs.
     n_workers = min(6, os.cpu_count() or 1) if workers is None else max(1, int(workers))
     if n_workers <= 1 or len(tasks) <= 1:
@@ -237,6 +242,7 @@ def export_all_recordings(
         with ProcessPoolExecutor(max_workers=n_workers) as pool:
             results = list(pool.map(_export_one_edf_worker, tasks))
 
+    # Step 3: Print a one-line summary for each exported recording.
     for res in results:
         rel_path = res.out_csv.relative_to(SPINDLES_CSV_DIR.parent)
         if res.n_ge5 is not None:

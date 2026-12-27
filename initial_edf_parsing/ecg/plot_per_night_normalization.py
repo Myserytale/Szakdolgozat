@@ -57,6 +57,7 @@ def compute_anova_eta2(df: pd.DataFrame, col: str) -> tuple[float, float]:
         ``(eta2, F_stat)`` where ``eta2`` is in ``[0, 1]`` (proportion of
         variance explained by sleep stage), or ``(nan, nan)`` if < 2 stages exist.
     """
+    # Step 1: Group metric values by AASM stage and compute total sum of squares
     sub = df[["stage_label", col]].dropna()
     groups = [g[col].to_numpy(float) for _, g in sub.groupby("stage_label") if len(g) > 0]
     if len(groups) < 2:
@@ -66,6 +67,7 @@ def compute_anova_eta2(df: pd.DataFrame, col: str) -> tuple[float, float]:
     ss_total = float(np.sum((vals - grand) ** 2))
     if ss_total <= 0:
         return np.nan, np.nan
+    # Step 2: Compute between-group sum of squares, eta-squared, and one-way ANOVA F
     # Between-group sum of squares: sum_k n_k * (mean_k - grand_mean)^2
     ss_between = sum(len(g) * (float(np.mean(g)) - grand) ** 2 for g in groups)
     f_stat, _ = f_oneway(*groups)
@@ -100,6 +102,7 @@ def build_summary_table(datasets: dict[str, pd.DataFrame]) -> pd.DataFrame:
     Returns:
         Summary DataFrame with one row per ``(dataset, metric)`` pair.
     """
+    # Step 1: Loop over datasets and HRV/HR metrics to compare 4 normalization tiers
     rows: list[dict] = []
     for ds_name, df in datasets.items():
         for metric in NORM_METRICS:
@@ -113,6 +116,7 @@ def build_summary_table(datasets: dict[str, pd.DataFrame]) -> pd.DataFrame:
             rho_subj, p_subj = compute_nrem_spearman(df, f"z_subj_{metric}")
             rho_night, p_night = compute_nrem_spearman(df, f"z_night_{metric}")
 
+            # Step 2: Compute 34-subject grand stage means (equal weight per participant)
             # Average within-subject first, then across subjects, so all 34 subjects weight equally
             subj_stage = (
                 df.groupby(["subject", "stage_label"])[f"z_night_{metric}"]
@@ -179,6 +183,7 @@ def plot_panel_a(
         norm: Matplotlib ``Normalize`` instance for the resting N2 HR colorbar.
         eta_raw_qc: One-way ANOVA eta^2 on raw HR across the 5 stages.
     """
+    # Step 1: Pivot raw mean HR to (34 subjects x 5 stages) and plot each subject
     x = np.arange(len(AASM_STAGE_ORDER), dtype=float)
     # Pivot to (34 subjects x 5 AASM stages)
     subj_raw = (
@@ -190,6 +195,7 @@ def plot_panel_a(
     for subj, row in subj_raw.iterrows():
         ax.plot(x, row.to_numpy(float), color=subj_colors[subj], lw=1.3, alpha=0.58)
 
+    # Step 2: Overlay the 34-subject grand mean and inset resting-HR colorbar
     grand_mean = subj_raw.mean(axis=0).to_numpy(float)
     ax.plot(
         x,
@@ -234,6 +240,7 @@ def plot_panel_b(
         subj_colors: Subject -> RGBA color mapping from ``compute_subject_color_map``.
         eta_night_qc: One-way ANOVA eta^2 on per-night normalized HR across the 5 stages.
     """
+    # Step 1: Pivot per-night delta-HR (vs. same-night N2) and plot all 34 subjects
     x = np.arange(len(AASM_STAGE_ORDER), dtype=float)
     subj_delta = (
         df_qc.groupby(["subject", "stage_label"])["delta_hr_from_n2_bpm"]
@@ -244,6 +251,7 @@ def plot_panel_b(
     for subj, row in subj_delta.iterrows():
         ax.plot(x, row.to_numpy(float), color=subj_colors[subj], lw=1.25, alpha=0.50)
 
+    # Step 2: Overlay 34-subject mean ± 95% CI errorbars and stage value annotations
     # 34-subject mean and 95% confidence interval (1.96 * SEM) per stage
     means = subj_delta.mean(axis=0).to_numpy(float)
     counts = subj_delta.notna().sum(axis=0).to_numpy(float)
@@ -292,6 +300,7 @@ def plot_panel_b(
 
 def main() -> None:
     """Load all-usable and T-wave QC datasets, save summary CSV, and render 2-panel figure."""
+    # Step 1: Load both all-usable and T-wave QC datasets and export summary CSV
     df_all = load_per_night_hypno_ecg(filter_twave_double_count=False)
     df_qc = load_per_night_hypno_ecg(filter_twave_double_count=True)
 
@@ -319,6 +328,7 @@ def main() -> None:
     ]
     print(summary_df[disp_cols].round(3).to_string(index=False))
 
+    # Step 2: Render Panel A (raw HR) vs. Panel B (per-night N2-referenced delta-HR)
     s_qc = summary_df[(summary_df["dataset"] == "twave_qc") & (summary_df["metric"] == "mean_hr_bpm")].iloc[0]
     subj_colors, norm, _ = compute_subject_color_map(df_qc)
 

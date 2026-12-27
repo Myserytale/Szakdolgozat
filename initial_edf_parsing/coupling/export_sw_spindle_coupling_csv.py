@@ -149,6 +149,7 @@ def extract_viewer_coupling_for_recording(
     if not overwrite and out_csv.exists():
         return {"recording_id": recording_id, "skipped": True}
 
+    # Step 1: Load all requested scalp EEG channels, hypnogram, and artifact matrix for this EDF
     signals, fs, hyp, artefacts, art_idx_map = load_multichannel_recording(
         edf_name, channels=ch_list
     )
@@ -156,6 +157,7 @@ def extract_viewer_coupling_for_recording(
     all_rows: list[dict[str, object]] = []
     edf_path = DATA_DIR / edf_name
 
+    # Step 2: Detect slow waves (with ndPAC) and spindles per channel, then match overlap
     for ch in ch_list:
         sig = np.asarray(signals[ch], dtype=np.float64)
         # Flip negative-up EDF channels so slow-wave troughs are negative and up-states positive
@@ -194,7 +196,7 @@ def extract_viewer_coupling_for_recording(
         if df_sp.empty:
             continue
 
-        # Sort chronologically by envelope peak (matching viewer default sort="time")
+        # Step 3: Sort chronologically by envelope peak and format one row per clean spindle
         df_sp = df_sp.sort_values("Peak", kind="stable").reset_index(drop=True)
 
         for sp_i, r in df_sp.iterrows():
@@ -318,6 +320,7 @@ def combine_and_summarize(recording_ids: list[str] | None = None) -> None:
     COUPLING_DATASET_DIR.mkdir(parents=True, exist_ok=True)
     SUMMARY_REPORT_CSV.parent.mkdir(parents=True, exist_ok=True)
 
+    # Step 1: Read and concatenate all per-recording event tables
     dfs = [pd.read_csv(p) for p in csv_paths]
     combined = pd.concat(dfs, ignore_index=True)
     combined.to_csv(COMBINED_NDPAC_CSV, index=False)
@@ -326,6 +329,7 @@ def combine_and_summarize(recording_ids: list[str] | None = None) -> None:
         f"{COMBINED_NDPAC_CSV.relative_to(PROJECT_ROOT)}"
     )
 
+    # Step 2: Summarize coupled %, ndPAC tiers, and circular SW phase stats per (recording, channel)
     summary_rows: list[dict[str, object]] = []
     for (rec_id, ch), grp in combined.groupby(["recording_id", "channel"], sort=True):
         sub_id = str(grp["subject_id"].iloc[0])

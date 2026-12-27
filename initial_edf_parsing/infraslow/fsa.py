@@ -28,7 +28,7 @@ from initial_edf_parsing.spindles.spindles import detect_yasa_spindles
 
 def main() -> None:
     """Computes binary spindle-train Welch PSDs across all EDFs and plots Fig. 5a reproduction."""
-    # 1. Settings: parietal P3 channel, 8-15 Hz spindle range, log-log display 0.0039-2.0 Hz
+    # Step 1: Settings — parietal P3 channel, 8-15 Hz spindle range, log-log display 0.0039-2.0 Hz
     single_edf = "BB0008_SP3.edf"
     channel = "P3"
     fast_range = (8.0, 15.0)
@@ -38,12 +38,12 @@ def main() -> None:
         2.0,
     )  # Wider frequency range (up to 2 Hz Nyquist at 4 Hz sampling)
 
-    # 2. Compute real & surrogate binary PSDs for every EDF file in the dataset
+    # Step 2: Compute real & surrogate binary PSDs for every EDF file in the dataset
     results = {}
     for edf_path in edf_files:
         name = edf_path.name
         signal, fs, hypnogram, artefacts, art_idx = load_recording(name, channel)
-        # Keep only artifact-free NREM2 samples
+        # Keep only artifact-free NREM2 samples (stage code 2, artifact flag 0)
         is_n2 = (hypnogram == 2) & (artefacts[:, art_idx] == 0)
 
         # Detect YASA spindles in N2 and filter to target frequency band
@@ -59,14 +59,14 @@ def main() -> None:
         except ValueError as e:
             print(f"{name}: skipped ({e})")
 
-    # 3. Single-recording and grand-mean aggregate PSDs across all valid nights
+    # Step 3: Extract single-recording PSD and compute grand-mean PSD across all valid nights
     single_res = results[single_edf]
     f = single_res["f"]
 
     avg_psd_orig = np.mean([r["psd_orig"] for r in results.values()], axis=0)
     avg_psd_perm = np.mean([r["psd_perm"] for r in results.values()], axis=0)
 
-    # 4. Plot: Left = single recording, Right = aggregate average across all EDFs (shared y-axis)
+    # Step 4: Plot log-log PSDs (Left = single recording, Right = aggregate average across all EDFs)
     fig, (ax_single, ax_avg) = plt.subplots(1, 2, figsize=(14, 5.5), sharey=True)
     mask = (f >= plot_fmin) & (f <= plot_fmax)
 

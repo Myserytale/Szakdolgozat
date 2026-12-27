@@ -57,9 +57,9 @@ def plot_spindle_raster(
     Returns:
         Dict with keys `'total'`, `'slow'`, `'fast'`, `'slow_pct'`, `'fast_pct'`, `'max_bin_count'`.
     """
+    # Step 1: Keep only finite events inside both the sleep window [0, t_max_h] and passband [f_min, f_max]
     t_arr = np.asarray(t_hours_sp, dtype=float)
     f_arr = np.asarray(freqs_sp, dtype=float)
-    # Keep only finite events inside both the sleep window [0, t_max_h] and passband [f_min, f_max]
     keep = (
         np.isfinite(t_arr)
         & np.isfinite(f_arr)
@@ -71,13 +71,14 @@ def plot_spindle_raster(
     t_valid = t_arr[keep]
     f_valid = f_arr[keep]
 
-    # Split events into slow (< 13 Hz) and fast (>= 13 Hz) populations
+    # Step 2: Split events into slow (< 13 Hz) and fast (>= 13 Hz) populations and count each
     is_slow = f_valid < cutoff_hz
     is_fast = ~is_slow
     n_total = int(len(t_valid))
     n_slow = int(np.sum(is_slow))
     n_fast = int(np.sum(is_fast))
 
+    # Step 3: Draw the 13 Hz reference line and scatter fast (orange) + slow (blue) spindle events
     ax.set_facecolor("#ffffff")
     # Dashed horizontal reference line separating slow vs. fast spindle bands
     ax.axhline(
@@ -140,12 +141,13 @@ def plot_spindle_raster(
 
     max_bin_count = 0
     if hist_ax is not None:
-        # Draw horizontal frequency histogram aligned to the main raster's y-axis
+        # Step 4: Draw horizontal frequency histogram aligned to the main raster's y-axis
         hist_ax.set_facecolor("#ffffff")
         bins = np.arange(f_min, f_max + hist_bin_hz * 0.5, hist_bin_hz)
         counts, edges = np.histogram(f_valid, bins=bins)
         centers = 0.5 * (edges[:-1] + edges[1:])
         widths = np.diff(edges)
+        # Color each 0.25 Hz bar blue (< 13 Hz) or orange (>= 13 Hz)
         colors = [SLOW_COLOR if c < cutoff_hz else FAST_COLOR for c in centers]
         hist_ax.barh(
             centers,
@@ -193,12 +195,15 @@ def compute_shared_hist_xmax(
     hist_bin_hz: float = 0.25,
 ) -> float:
     """Computes a shared histogram x-axis ceiling across multiple EEG channels (with 12% headroom)."""
+    # Step 1: Build common 0.25 Hz frequency bin edges
     bins = np.arange(f_min, f_max + hist_bin_hz * 0.5, hist_bin_hz)
     peak = 0
+    # Step 2: Find the highest single-bin spindle count across all channels
     for arr in freq_arrays:
         vals = np.asarray(arr, dtype=float)
         vals = vals[np.isfinite(vals) & (vals >= f_min) & (vals <= f_max)]
         if len(vals):
             counts, _ = np.histogram(vals, bins=bins)
             peak = max(peak, int(counts.max()))
+    # Step 3: Add 12% visual headroom so bars never touch the right border
     return max(1.0, peak * 1.12)

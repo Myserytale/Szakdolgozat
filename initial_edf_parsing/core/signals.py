@@ -67,13 +67,16 @@ def contiguous_runs(mask: np.ndarray, min_len: int = 1) -> list[RunSpan]:
     Returns:
         List of `RunSpan(start, end)` half-open intervals `[start, end)`.
     """
+    # Step 1: Ensure we have a 1D boolean array; return empty list if there are no samples
     arr = np.asarray(mask, dtype=bool)
     if arr.size == 0:
         return []
+    # Step 2: Detect rising (+1 = False->True) and falling (-1 = True->False) edges
     # Pad with False at both ends so a run starting at index 0 or ending at N-1 still creates a +1/-1 edge
     edges = np.diff(np.concatenate(([False], arr, [False])).astype(np.int8))
     starts = np.flatnonzero(edges == 1)
     ends = np.flatnonzero(edges == -1)
+    # Step 3: Keep only runs whose sample count (end - start) is at least min_len
     return [RunSpan(int(s), int(e)) for s, e in zip(starts, ends) if (e - s) >= min_len]
 
 
@@ -87,9 +90,11 @@ def rolling_nanmean(arr: np.ndarray, win: int = 5) -> np.ndarray:
     Returns:
         1D `float64` array of shape `(n_points,)`; entries whose window has only NaNs remain NaN.
     """
+    # Step 1: Allocate float64 output filled with NaN (missing) values
     arr_f = np.asarray(arr, dtype=np.float64)
     half = win // 2
     out = np.full_like(arr_f, np.nan, dtype=np.float64)
+    # Step 2: Slide centered window [idx - half, idx + half] and average only finite values
     for idx in range(len(arr_f)):
         chunk = arr_f[max(0, idx - half) : min(len(arr_f), idx + half + 1)]
         if np.any(np.isfinite(chunk)):
@@ -110,15 +115,19 @@ def interpolate_short_gaps(
     Returns:
         Copy of `arr_2d` with interior invalid runs of length `<= max_gap` linearly interpolated.
     """
+    # Step 1: Copy input array so we do not mutate the caller's matrix
     out = arr_2d.copy()
     n = len(valid_mask)
+    # Step 2: Find every contiguous run of invalid rows (~valid_mask = True means missing/artifact)
     # Only fill interior gaps (s > 0 and e < n) so we never extrapolate past recording boundaries
     for s, e in contiguous_runs(~np.asarray(valid_mask, dtype=bool), min_len=1):
         if s > 0 and e < n and (e - s) <= max_gap:
+            # Step 3: Blend linearly between the last clean row before the gap and first clean row after
             left = out[s - 1]
             right = out[e]
             gap = e - s
             for k in range(gap):
+                # alpha goes from 1/(gap+1) to gap/(gap+1) across the missing rows
                 alpha = (k + 1) / (gap + 1)
                 out[s + k] = (1.0 - alpha) * left + alpha * right
     return out
@@ -138,19 +147,20 @@ def interpolate_short_nan_gaps_1d(
         `GapFillResult(filled, valid_mask)` where `filled` has all NaNs interpolated for safe
         filtering and `valid_mask` is False inside long gaps (> `max_gap_samples`) and edges.
     """
+    # Step 1: Identify finite (non-NaN) samples; if none exist, return zeros and all-False mask
     x = np.asarray(arr, dtype=np.float64)
     n = len(x)
     finite = np.isfinite(x)
     if not np.any(finite):
         return GapFillResult(np.zeros(n, dtype=np.float64), np.zeros(n, dtype=bool))
 
-    # Mark originally finite samples AND short interior NaN gaps as valid
+    # Step 2: Build validity mask — keep originally finite samples plus short interior gaps (<= max_gap_samples)
     valid = finite.copy()
     for span in contiguous_runs(~finite, min_len=1):
         if span.start > 0 and span.end < n and (span.end - span.start) <= max_gap_samples:
             valid[span.start : span.end] = True
 
-    # Linearly fill all NaNs across the full array so zero-phase SciPy filters do not propagate NaNs
+    # Step 3: Linearly interpolate every NaN across the whole array so zero-phase filters do not fail
     idx = np.arange(n)
     filled = np.interp(idx, idx[finite], x[finite])
     return GapFillResult(filled, valid)
@@ -237,14 +247,16 @@ def rayleigh_stats(phases: np.ndarray) -> dict:
         `'z'` (Rayleigh test statistic `n * plv^2`), `'p'` (approximate p-value `exp(-z)`),
         and `'pref_deg'` (preferred phase angle in degrees).
     """
+    # Step 1: Drop NaN/infinite phase angles
     ph = np.asarray(phases, dtype=np.float64)
     ph = ph[np.isfinite(ph)]
     n = len(ph)
     if n == 0:
         return {"n": 0, "plv": np.nan, "z": np.nan, "p": np.nan, "pref_deg": np.nan}
-    # Unit vectors exp(i * phase) averaged on the complex plane
+    # Step 2: Average unit vectors exp(i * phase) on the complex plane to get mean vector length (PLV)
     z_vec = np.mean(np.exp(1j * ph))
     plv = float(np.abs(z_vec))
+    # Step 3: Compute Rayleigh Z = n * PLV^2 and approximate p-value = exp(-Z)
     z_stat = float(n * (plv**2))
     return {
         "n": int(n),
@@ -264,10 +276,13 @@ def circular_summary(phases_rad: np.ndarray) -> CircularSummary:
     Returns:
         `CircularSummary(pref_deg, mvl, upstate_pct)`.
     """
+    # Step 1: Keep only finite radian phases
     ph = phases_rad[np.isfinite(phases_rad)]
     if ph.size == 0:
         return CircularSummary(np.nan, np.nan, np.nan)
+    # Step 2: Average unit vectors exp(i * phase) to find preferred direction and concentration (MVL)
     z = np.mean(np.exp(1j * ph))
+    # Step 3: Return rounded angle (deg), MVL (0..1), and % of phases on the positive-cosine half ([-90, +90] deg)
     return CircularSummary(
         pref_deg=round(float(np.degrees(np.angle(z))), 2),
         mvl=round(float(np.abs(z)), 4),

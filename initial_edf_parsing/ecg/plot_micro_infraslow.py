@@ -46,6 +46,7 @@ def plot_panel_a(ax: plt.Axes, res: dict) -> None:
     f_mhz = res["f_mhz"]
     psd_n2 = res["psd_hr_n2"]
     psd_sws = res["psd_hr_sws"]
+    # Step 1: Select the 3.9–45.0 mHz infraslow band and compute mean ± SEM across bouts
     # Restrict display to the 3.9–45.0 mHz infraslow window
     mask = (f_mhz >= 3.9) & (f_mhz <= 45.0)
     fm = f_mhz[mask]
@@ -56,6 +57,7 @@ def plot_panel_a(ax: plt.Axes, res: dict) -> None:
     sw_m = psd_sws[:, mask].mean(axis=0)
     sw_sem = psd_sws[:, mask].std(axis=0, ddof=1) / np.sqrt(len(psd_sws))
 
+    # Step 2: Shade the 8–35 mHz infraslow band and plot N2 vs. SWS PSD curves + SEM ribbons
     # Shade the canonical 8–35 mHz infraslow cardiac/sigma band in light gray
     ax.axvspan(8.0, 35.0, color="#e2e8f0", alpha=0.45, zorder=0, label="8–35 mHz Infraslow Band")
     ax.plot(fm, n2_m, color="#1f77b4", lw=2.2, label=f"Stage N2 ({len(psd_n2)} segs)")
@@ -89,12 +91,12 @@ def plot_panel_b(ax: plt.Axes, res: dict) -> None:
     xc_f, xc_s, xc_surr = res["xc_fast_nights"], res["xc_slow_nights"], res["xc_surr_nights"]
     n_nights = len(xc_f)
 
-    # Locate the peak mean cross-correlation for fast sigma to annotate on the plot
+    # Step 1: Locate the peak mean cross-correlation for fast sigma to annotate on the plot
     mf = np.nanmean(xc_f, axis=0)
     pk_i = int(np.nanargmax(mf))
     pk_t, pk_v = float(tau[pk_i]), float(mf[pk_i])
 
-    # Plot mean ± SEM ribbons for fast sigma, slow sigma, and time-reversed HR surrogate
+    # Step 2: Plot mean ± SEM ribbons for fast sigma, slow sigma, and time-reversed HR surrogate
     for arr, color, ls, lw, label in [
         (xc_f, BAND_COLORS["fast"], "-", 2.3, f"Fast Sigma 13–15.5 Hz (peak r = {pk_v:+.2f} @ {pk_t:+.2f} s)"),
         (xc_s, BAND_COLORS["slow"], "-", 1.9, "Slow Sigma 11–13 Hz"),
@@ -106,7 +108,7 @@ def plot_panel_b(ax: plt.Axes, res: dict) -> None:
         ax.plot(tau, m, color=color, ls=ls, lw=lw, label=label)
         ax.fill_between(tau, m - sem, m + sem, color=color, alpha=0.16)
 
-    # Mark the fast-sigma peak and draw zero-lag / zero-correlation reference lines
+    # Step 3: Mark the fast-sigma peak and draw zero-lag / zero-correlation reference lines
     ax.plot(pk_t, pk_v, "o", color=BAND_COLORS["fast"], ms=5.5, zorder=6)
     ax.axvline(0.0, color="#222222", ls=":", lw=1.15)
     ax.axhline(0.0, color="#64748b", lw=0.8, alpha=0.65)
@@ -122,7 +124,9 @@ def plot_panel_b(ax: plt.Axes, res: dict) -> None:
 
 def main() -> None:
     """Compute micro/infraslow metrics across all 14 EDFs and save the 2-panel figure."""
+    # Step 1: Compute infraslow PSDs and lagged cross-correlations across all 14 EDFs
     res = compute_micro_and_infraslow(fs_grid=FS_GRID, eeg_channel=EEG_CHANNEL)
+    # Step 2: Render Panel A (PSD) and Panel B (cross-correlation) side by side and save PNG
     fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(12.8, 4.9))
     plot_panel_a(ax_a, res)
     plot_panel_b(ax_b, res)

@@ -82,6 +82,7 @@ def sliding_window_xcorr(
         2D float64 array of shape ``(len(lags), len(starts))`` containing Pearson
         ``r`` in ``[-1, 1]`` (``NaN`` where valid sample count or variance is too low).
     """
+    # Step 1: Globally z-score x and y so prefix sums stay numerically stable
     n = min(len(x), len(y))
     xv = np.asarray(x[:n], dtype=np.float64)
     yv = np.asarray(y[:n], dtype=np.float64)
@@ -99,6 +100,7 @@ def sliding_window_xcorr(
     xn = (xv - xm_g) / xs_g
     yn = (yv - ym_g) / ys_g
 
+    # Step 2: Loop over lags, build prefix sums of valid masks, x, y, x^2, y^2, and x*y
     starts = np.asarray(starts, dtype=np.int64)
     for i, lag in enumerate(lags):
         lag_i = int(lag)
@@ -130,6 +132,7 @@ def sliding_window_xcorr(
         cs_yy = np.concatenate(([0.0], np.cumsum(y0 * y0)))
         cs_xy = np.concatenate(([0.0], np.cumsum(x0 * y0)))
 
+        # Step 3: Evaluate O(1) window covariance and variances from prefix-sum differences
         idx0 = s_off[ok_s]
         idx1 = idx0 + win_samples
 
@@ -181,6 +184,7 @@ def plot_recording_windowed_xcorr(
             ±120 s; otherwise correlate raw ordinal sleep depth vs. R-R over ±10 min.
         show: If True, display the figure interactively via ``plt.show()``.
     """
+    # Step 1: Load ECG R-peaks and hypnogram, align to 1 Hz inside [lights-off, lights-on]
     off_s, on_s = windows[stem]
     ecg_d = load_ecg(f"{stem}.edf")
     fs = float(ecg_d["fs"])
@@ -195,6 +199,7 @@ def plot_recording_windowed_xcorr(
     hyp_1hz, rr_1hz = hyp_1hz[:n], rr_1hz[:n]
     dur_h = n / 3600.0
 
+    # Step 2: Build sliding-window grid edges and choose state-depth vs. derivative mode
     # Map categorical Guildford stage codes to ordinal sleep depth (Wake=0 .. N4=5)
     depth_1hz = np.array([STAGE_TO_DEPTH.get(int(c), np.nan) for c in hyp_1hz], dtype=np.float64)
 
@@ -224,11 +229,12 @@ def plot_recording_windowed_xcorr(
         ylabel = "Time Shift τ (min)  [τ < 0: ECG leads | τ > 0: ECG lags]"
         vmax = 0.65
 
+    # Step 3: Compute the 2D (lag x time) correlation heatmap
     # Compute (n_lags, n_windows) correlation matrix and lag bin edges
     corr_map = sliding_window_xcorr(x_sig, y_sig, win_s, starts, lags)
     y_edges = np.concatenate(([y_vals[0] - 0.5 * dy], y_vals + 0.5 * dy))
 
-    # 2. Sleep-stage context above the 2D time-lag plot
+    # Step 4: Render hypnogram above the 2D heatmap with colorbar and save PNG
     fig = plt.figure(figsize=(12.5, 5.5))
     grid = fig.add_gridspec(
         2, 2, width_ratios=[1.0, 0.035], height_ratios=[0.8, 4.0], hspace=0.08, wspace=0.04,
@@ -275,6 +281,7 @@ def plot_recording_windowed_xcorr(
 
 def main() -> None:
     """Parse CLI arguments and generate windowed cross-correlation figure(s)."""
+    # Step 1: Parse CLI options (--stem, --window-min, --step-sec, --derivative, --export-all)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stem", default=DEFAULT_STEM, help=f"Recording stem to plot (default: {DEFAULT_STEM}).")
     parser.add_argument("--window-min", type=int, default=DEFAULT_WINDOW_MIN, help="Sliding window width in minutes.")
@@ -292,6 +299,7 @@ def main() -> None:
     parser.add_argument("--show", action="store_true", help="Display the figure interactively.")
     args = parser.parse_args()
 
+    # Step 2: Render all 14 recordings or the single requested recording
     windows = load_bed_wake_windows(BED_WAKE_CSV)
     if args.export_all:
         OUT_PER_REC_DIR.mkdir(parents=True, exist_ok=True)

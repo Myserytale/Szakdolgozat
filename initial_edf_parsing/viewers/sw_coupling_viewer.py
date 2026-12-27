@@ -100,11 +100,13 @@ def load_night_data(
         In-memory cache keyed by `(recording_stem, channel)` to avoid re-detecting
         when switching back to a previously viewed night.
     """
+    # Step 1: Return cached night data immediately if already loaded for (stem, channel).
     stem = Path(edf_name).stem
     key = (stem, channel)
     if key in cache:
         return cache[key]
 
+    # Step 2: Load EEG, apply polarity inversion if needed, and detect YASA slow waves.
     signal, fs, hyp, art, art_idx = load_recording(edf_name, channel)
     signal = np.asarray(signal, dtype=np.float64)
     # Invert polarity if this EDF channel has inverted electrode polarity so SW
@@ -121,6 +123,7 @@ def load_night_data(
         df_sw["ndPAC"] = pd.to_numeric(df_sw["ndPAC"], errors="coerce").fillna(0.0)
         df_sw = df_sw.reset_index(drop=True)
 
+    # Step 3: Compute SW (0.3-1.5 Hz) phase & sigma (11-16 Hz) envelope, then detect spindles.
     # Precompute slow-wave (0.3-1.5 Hz) trace & instantaneous phase, plus 11-16 Hz
     # sigma trace & Hilbert envelope for instant window slicing during browsing.
     sw_trace = _bandpass(signal, fs, (0.3, 1.5))
@@ -169,6 +172,7 @@ def _sorted_indices(df_sp: pd.DataFrame, sort_mode: str) -> np.ndarray:
 
 def main() -> None:
     """Launch the interactive spindle–slow-wave coupling viewer (or save preview PNG)."""
+    # Step 1: Parse CLI arguments and resolve the initial EDF recording index.
     parser = argparse.ArgumentParser(description="Browse spindle–slow-wave coupling chronologically.")
     parser.add_argument("--recording", default=None, help="EDF stem or filename (default: first EDF).")
     parser.add_argument("--channel", default="C3", help="EEG channel (default: C3).")
@@ -194,6 +198,7 @@ def main() -> None:
     stages = tuple(args.stages)
     cache: dict[tuple[str, str], dict] = {}
 
+    # Step 2: Create the 3x2 GridSpec layout (3 time-series panels left, 3 summary panels right).
     fig = plt.figure(figsize=(12.8, 7.2))
     gs = fig.add_gridspec(
         3,
@@ -234,6 +239,7 @@ def main() -> None:
 
     def render() -> None:
         """Redraw all 6 panels for the currently selected spindle, broad band, and night."""
+        # Step 1: Load cached night data, sort spindles, and extract the current spindle's metadata.
         nonlocal ev_pos
         data = load_night_data(edf_names[rec_idx], args.channel, stages, cache)
         fb = BROAD_MODES[broad_idx]
@@ -265,6 +271,7 @@ def main() -> None:
         has_sw = c_sw_idx >= 0
         ndpac = float(row["ndPAC"])
 
+        # Step 2: Slice the 5 s window centered on the spindle peak (t = 0).
         # Slice 5 s window [t_peak - 2.5 s, t_peak + 2.5 s] and center raw EEG around 0 µV.
         c = int(round(t_peak * fs))
         s = max(0, c - half)
@@ -276,6 +283,7 @@ def main() -> None:
         sp_seg = data["sp_trace"][s:e]
         env_seg = data["sp_env"][s:e]
 
+        # Step 3: Overlay artifacts, slow waves, spindles, and raw/SW/sigma traces on the left panels.
         # 1) Artifacts in window
         win_art = data["art_mask"][s:e]
         art_sec = float(np.sum(win_art)) / float(fs)
@@ -387,6 +395,7 @@ def main() -> None:
         ]
         ax_raw.legend(handles=legend_items, loc="upper left", fontsize=7.4, frameon=True, framealpha=0.9, ncol=2)
 
+        # Step 4: Draw the right-column phase diagram, ndPAC strength bar, and metrics card.
         # 5) Right Top: Plain 1-cycle slow-wave phase diagram
         # Draw cos(theta) so 0° = Up-state peak (+1) and ±180° = Down-state trough (-1),
         # overlaid with an 18-bin background histogram of all coupled spindles in the night.
@@ -501,12 +510,14 @@ def main() -> None:
 
     def step_event(delta: int) -> None:
         """Move `delta` spindles forward or backward in the current sort order."""
+        # Step 1: Load cached night data, sort spindles, and extract the current spindle's metadata.
         nonlocal ev_pos
         ev_pos += delta
         render()
 
     def step_to_coupled(direction: int) -> None:
         """Jump to the next (`+1`) or previous (`-1`) spindle that overlaps a slow wave."""
+        # Step 1: Load cached night data, sort spindles, and extract the current spindle's metadata.
         nonlocal ev_pos
         data = load_night_data(edf_names[rec_idx], args.channel, stages, cache)
         df_sp = data["spindles_by_broad"][BROAD_MODES[broad_idx]]
@@ -547,6 +558,7 @@ def main() -> None:
         buttons["broad"].label.set_text(BROAD_LABELS[BROAD_MODES[broad_idx]])
         render()
 
+    # Step 3: Connect buttons and keyboard shortcuts, render initial view, and show/save.
     buttons["prev_ev"].on_clicked(lambda _e: step_event(-1))
     buttons["next_ev"].on_clicked(lambda _e: step_event(1))
     buttons["next_coupled"].on_clicked(lambda _e: step_to_coupled(1))

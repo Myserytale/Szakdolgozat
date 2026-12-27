@@ -62,12 +62,12 @@ def load_hypnogram_from_ecg_csv(ecg_df: pd.DataFrame, stem: str) -> np.ndarray:
     Returns:
         1D `int16` NumPy array of sleep-stage codes sampled at 1 Hz (1 value per second).
     """
-    # Split 'BB0008_SP2' into subject='BB0008' and session number sp=2
+    # Step 1: Parse recording stem 'BB0008_SP2' into subject='BB0008' and night number sp=2
     subj, sp_str = stem.split("_SP")
     sub = ecg_df[(ecg_df["subject"] == subj) & (ecg_df["sp"] == int(sp_str))]
     if sub.empty:
         raise ValueError(f"No hypnogram rows for {stem} in {ECG_HYP_CSV}")
-    # Expand each contiguous stage bout by repeating `hypno` for `length` seconds
+    # Step 2: Expand each contiguous stage bout by repeating `hypno` for `length` seconds (1 Hz output)
     return np.repeat(
         sub["hypno"].to_numpy(dtype=np.int16),
         sub["length"].to_numpy(dtype=int),
@@ -90,15 +90,17 @@ def filter_events_to_window(
         Filtered copy of `df` with added `mid_rel_s` (seconds since Lights-Off)
         and `t_hour` (hours since Lights-Off) float64 columns.
     """
+    # Step 1: Handle empty event tables cleanly by returning empty relative-time columns
     if df.empty:
         out = df.copy()
         out["mid_rel_s"] = np.array([], dtype=float)
         out["t_hour"] = np.array([], dtype=float)
         return out
-    # Compute each event's midpoint in seconds from EDF start and keep events inside [off_s, on_s]
+    # Step 2: Compute each event's midpoint in seconds from EDF start and keep events inside [off_s, on_s]
     mid_raw = 0.5 * (df[start_col].to_numpy(float) + df[end_col].to_numpy(float))
     mask = (mid_raw >= off_s) & (mid_raw <= on_s)
     sub = df.loc[mask].copy()
+    # Step 3: Express midpoint relative to Lights-Off in both seconds and hours
     sub["mid_rel_s"] = mid_raw[mask] - off_s
     sub["t_hour"] = sub["mid_rel_s"] / 3600.0
     return sub
