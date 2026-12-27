@@ -1,11 +1,17 @@
 """
 Export detected YASA sleep spindles (11–16 Hz) to CSV files
 ===========================================================
-Directory structure:
-  outputs/spindles_csv/yasa/
-    └── BB0008_SP2.csv ... BB0009_SP8.csv
+Batch-processes EDF recordings in `DATA_DIR` (256 Hz EEG in µV + hypnogram +
+per-channel artifact masks), runs YASA spindle detection, optionally computes
+12-channel spatial coincidence (`n_channels`), and writes one CSV per recording.
 
-Columns: start_s, end_s, length_s, sleep_stage, amplitude_uV, frequency_Hz, n_channels
+Inputs:
+    - EDF recordings + `_hypart.txt` hypnogram/artifact annotations via
+      `load_multichannel_recording` / `load_recording`.
+
+Outputs:
+    outputs/spindles_csv/yasa/<recording_stem>.csv
+    Columns: start_s, end_s, length_s, sleep_stage, amplitude_uV, frequency_Hz, n_channels
 """
 
 import argparse
@@ -33,9 +39,10 @@ from initial_edf_parsing.spindles.spindles import (
 
 
 def _csv_has_n_channels(csv_path: Path) -> bool:
-    """Checks whether an existing CSV file already includes the `n_channels` column."""
+    """Check whether an existing CSV file already includes the `n_channels` column."""
     if not csv_path.exists():
         return False
+    # Read only the first row (CSV header) without loading the whole file.
     with open(csv_path, "r", newline="") as f:
         header = next(csv.reader(f), [])
     return "n_channels" in header
@@ -51,12 +58,37 @@ def export_spindles_for_recording(
     overwrite: bool = True,
     quiet: bool = False,
 ) -> Path:
-    """Runs YASA spindle detection on one recording and saves its CSV file.
+    """Run YASA spindle detection on one recording and save its CSV file.
 
     When `multichannel=True` (default), detects across all 12 scalp EEG channels
     (`EEG_CHANNELS`) to populate `n_channels` (1..12) for each spindle on `channel`.
+
+    Parameters
+    ----------
+    edf_name : str
+        EDF filename (e.g., `"BB0008_SP2.edf"`).
+    channel : str
+        Primary EEG channel whose spindles are exported (default `"C3"`).
+    stages : tuple[int, ...]
+        Sleep stage integer codes to include (default `(2, 3, 4)` for N2-N4).
+    freq_sp : tuple[float, float]
+        Spindle passband in Hz (default `(11, 16)`).
+    multichannel : bool
+        If True, detect across all scalp channels to compute `n_channels`.
+    min_channels : int
+        Minimum simultaneous active channels required to keep a spindle (default 1).
+    overwrite : bool
+        If False, skip recordings whose CSV already exists (with `n_channels` if needed).
+    quiet : bool
+        Suppress per-file stdout logging (used by parallel worker processes).
+
+    Returns
+    -------
+    Path
+        Path to the written (or skipped) CSV file.
     """
     out_csv = get_spindle_csv_path(edf_name)
+    # Skip work if the target CSV already exists and meets the schema requirement.
     if (
         not overwrite
         and out_csv.exists()
@@ -65,6 +97,7 @@ def export_spindles_for_recording(
         return out_csv
 
     if multichannel:
+        # Ensure the primary channel is included alongside the standard 12-channel montage.
         ch_list = list(EEG_CHANNELS)
         if channel not in ch_list:
             ch_list.append(channel)
@@ -72,6 +105,7 @@ def export_spindles_for_recording(
             edf_name, channels=ch_list
         )
         n_samples = len(hypnogram)
+        # Detect YASA spindles independently on each channel using its own artifact column.
         yasa_by_ch = detect_yasa_spindles_multichannel(
             signals,
             fs,
@@ -81,6 +115,7 @@ def export_spindles_for_recording(
             stage_code=stages,
             freq_sp=freq_sp,
         )
+        # Count how many channels are simultaneously active during each primary-channel spindle.
         spindles = annotate_multichannel_coincidence(
             yasa_by_ch[channel], yasa_by_ch, n_samples
         )
@@ -89,6 +124,7 @@ def export_spindles_for_recording(
                 spindles, min_channels=min_channels
             )
     else:
+        # Single-channel fast path: skip loading the other 11 channels.
         signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
         spindles = detect_yasa_spindles(
             signal,
@@ -118,6 +154,8 @@ def export_spindles_for_recording(
 
 @dataclass
 class SpindleExportTask:
+    """Parameters for a single-EDF export job (picklable for `ProcessPoolExecutor`)."""
+
     edf_name: str
     channel: str
     stages: tuple[int, ...]
@@ -129,6 +167,8 @@ class SpindleExportTask:
 
 @dataclass
 class SpindleExportResult:
+    """Summary counts returned by `_export_one_edf_worker` after CSV creation."""
+
     edf_name: str
     out_csv: Path
     n_total: int
@@ -147,6 +187,7 @@ def _export_one_edf_worker(task: SpindleExportTask) -> SpindleExportResult:
         overwrite=task.overwrite,
         quiet=True,
     )
+    # Re-read the written CSV to report exact exported row counts (handles skipped files too).
     with open(out_csv, "r", newline="") as f:
         rows = list(csv.DictReader(f))
     n_total = len(rows)
@@ -172,7 +213,10 @@ def export_all_recordings(
     overwrite: bool = True,
     workers: int | None = None,
 ) -> None:
-    """Exports YASA spindle CSVs across all recordings in DATA_DIR."""
+    """Export YASA spindle CSVs across all EDF recordings in `DATA_DIR`.
+
+    Uses `ProcessPoolExecutor` when `workers > 1` and multiple EDFs are present.
+    """
     tasks = [
         SpindleExportTask(
             edf_name=edf_path.name,
@@ -185,6 +229,7 @@ def export_all_recordings(
         )
         for edf_path in edf_files
     ]
+    # Cap default worker pool at 6 processes to avoid excessive RAM usage across EDFs.
     n_workers = min(6, os.cpu_count() or 1) if workers is None else max(1, int(workers))
     if n_workers <= 1 or len(tasks) <= 1:
         results = [_export_one_edf_worker(task) for task in tasks]

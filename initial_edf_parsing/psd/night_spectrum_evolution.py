@@ -2,12 +2,12 @@
 Full-Night EEG Spectral Evolution & YASA Slow-Wave / Spindle Relationship
 =========================================================================
 Computes 30-second epoch Welch PSDs across the Lights-Off -> Lights-On sleep window
-and visualizes:
+for `BB0008_SP3.edf` (C3, 256 Hz) and saves `outputs/figures/night_evolution/night_spectrum_evolution.png`:
 1. Hypnogram (Wake, REM, N1, N2, N3, N4).
-2. Full-night spectrogram (0.5-20 Hz, dB scale), interpolating only short (<=2 epoch)
+2. Full-night spectrogram (0.5–20 Hz, dB scale), interpolating only short (<=2 epoch)
    artifact gaps and masking extended Wake/movement blocks in neutral dark gray.
-3. YASA Slow Waves (0.3-1.5 Hz, events/min) vs. YASA Sleep Spindles (spindles/min).
-4. Sleep Spindle Event Raster (11-16 Hz) with marginal frequency histogram.
+3. YASA Slow Waves (0.3–1.5 Hz, events/min) vs. YASA Sleep Spindles (spindles/min).
+4. Sleep Spindle Event Raster (11–16 Hz) with marginal frequency histogram.
 """
 
 from pathlib import Path
@@ -43,10 +43,24 @@ def compute_night_spectrogram(
     welch_sec: int = 4,
     max_interp_gap_epochs: int = 2,
 ) -> dict:
-    """Computes clean 30 s epoch Welch PSDs across Lights-Off -> Lights-On."""
+    """Computes clean 30 s epoch Welch PSDs across Lights-Off -> Lights-On.
+
+    Args:
+        edf_name: EDF filename inside `Guildford/`.
+        channel: EEG channel label (default `'C3'`).
+        epoch_sec: Epoch length in seconds (default 30 s).
+        welch_sec: Sub-window length in seconds for Welch PSD (default 4 s -> 0.25 Hz bins).
+        max_interp_gap_epochs: Max consecutive artifact-corrupted epochs to linearly interpolate.
+
+    Returns:
+        Dict with keys `'stem'`, `'fs'`, `'off_s'`, `'on_s'`, `'n_epochs'`, `'freqs'` (Hz),
+        `'t_hours'`, `'hyp_epochs'`, `'Sxx_interp'` (uV^2/Hz, shape `(n_epochs, n_freqs)`),
+        `'valid_spec'`, and `'interp_valid'`.
+    """
     signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
     art_mask = artefacts[:, art_idx] != 0
 
+    # Trim recording to [Lights-Off, Lights-On] sleep window
     stem = Path(edf_name).stem
     off_s, on_s = get_sleep_window_sec(stem)
     first_sample = max(0, int(round(off_s * fs)))
@@ -59,12 +73,13 @@ def compute_night_spectrogram(
     epoch_len = fs * epoch_sec
     n_epochs = len(signal) // epoch_len
     nperseg = fs * welch_sec
-    step = nperseg // 2
+    step = nperseg // 2  # 50% overlap between 4 s sub-windows
     freqs = np.fft.rfftfreq(nperseg, 1.0 / fs)
 
     Sxx_spec = np.full((n_epochs, len(freqs)), np.nan, dtype=np.float64)
     hyp_epochs = hypnogram[: n_epochs * epoch_len : epoch_len]
 
+    # Average only artifact-free 4 s sub-windows within each 30 s epoch
     for ep in range(n_epochs):
         s = ep * epoch_len
         e = s + epoch_len
@@ -85,6 +100,7 @@ def compute_night_spectrogram(
         if sub_psds:
             Sxx_spec[ep] = np.mean(sub_psds, axis=0)
 
+    # Interpolate only brief <= 2-epoch (<= 60 s) gaps; leave extended artifact blocks as NaN
     valid_spec = ~np.isnan(Sxx_spec[:, 0])
     Sxx_interp = interpolate_short_gaps(Sxx_spec, valid_spec, max_gap=max_interp_gap_epochs)
     interp_valid = ~np.isnan(Sxx_interp[:, 0])
@@ -105,6 +121,7 @@ def compute_night_spectrogram(
 
 
 def main() -> None:
+    """Computes full-night spectrogram, loads CSV slow waves/spindles, and renders 4-row figure."""
     edf_name = "BB0008_SP3.edf"
     channel = "C3"
     epoch_sec = 30

@@ -1,8 +1,27 @@
-"""Multi-Night N2 Segment HRV Correlations & FD Trajectory: Fast vs. Slow Spindles."""
+"""Multi-Night N2 Segment HRV Correlations & FD Trajectory: Fast vs. Slow Spindles.
+
+Generates a 2x2 diagnostic figure across all usable Stage N2 segments from the
+14 forced-desynchrony nights (N=2 participants, SP2–SP8):
+  - Panel A: N2 mean HR (bpm) vs. fast spindle density (>=13 Hz, /min), showing
+    per-subject Spearman correlations, within-subject z-scored Pearson r, and
+    the misleading pooled Spearman rho (Simpson's paradox).
+  - Panel B: N2 mean HR (bpm) vs. slow spindle density (<13 Hz, /min).
+  - Panel C: Within-subject z-scored log10 HF HRV power vs. fast/slow spindle
+    density, testing whether vagal tone tracks fast spindles selectively.
+  - Panel D: Forced-desynchrony episode trajectory (SP2 -> SP8) of within-
+    subject z-scored N2 HR, fast spindle density, and slow spindle density.
+
+Inputs:
+  - ``align_ecg_segments_with_spindles()`` from ``ecg.py``.
+
+Output:
+  - ``OUT_FIG_DIR / "ecg_spindle_segment_correlations.png"`` (150 dpi PNG).
+"""
 
 import sys
 import matplotlib
 
+# Use a non-interactive backend when saving to disk unless --show is passed
 if __name__ == "__main__" and "--show" not in sys.argv:
     matplotlib.use("Agg")
 
@@ -31,7 +50,20 @@ def plot_hr_panel(
     title: str,
     show_simpson: bool = False,
 ) -> None:
+    """Plot N2 segment mean HR vs. a spindle density metric, per-subject and within-subject.
+
+    Args:
+        ax: Target Matplotlib Axes.
+        df_n2: DataFrame of aligned N2 segments containing ``subject``,
+            ``mean_hr_bpm``, and ``y_col``.
+        y_col: Column name for the y-axis spindle density (/min).
+        ylabel: Y-axis label string.
+        title: Panel title string.
+        show_simpson: If True, also display the pooled raw Spearman rho to
+            illustrate Simpson's paradox across participants.
+    """
     stats = []
+    # Plot scatter + OLS regression line + Spearman rho separately for each participant
     for subj, color in SUBJECT_COLORS.items():
         sub = df_n2[df_n2["subject"] == subj][["mean_hr_bpm", y_col]].dropna()
         x, y = sub["mean_hr_bpm"].to_numpy(float), sub[y_col].to_numpy(float)
@@ -42,13 +74,16 @@ def plot_hr_panel(
         r_sp, _ = spearmanr(x, y)
         stats.append(f"{subj}: ρ = {r_sp:+.2f}")
 
+    # Z-score within each participant to remove baseline HR/density differences
     vz = df_n2.groupby("subject")[["mean_hr_bpm", y_col]].transform(safe_zscore).dropna()
     r_z, _ = pearsonr(vz["mean_hr_bpm"], vz[y_col])
     stats.append(f"Within-subj z: r = {r_z:+.2f}")
     if show_simpson:
+        # Pooled correlation ignores participant grouping and can flip sign (Simpson's paradox)
         r_raw, _ = spearmanr(df_n2["mean_hr_bpm"], df_n2[y_col])
         stats.append(f"Pooled raw ρ = {r_raw:+.2f} (Simpson's)")
 
+    # Add 25% vertical headroom so the stats annotation box does not overlap points
     ymin, ymax = ax.get_ylim()
     ax.set_ylim(min(-0.3, ymin), ymax + 0.25 * (ymax - ymin))
     ax.text(
@@ -69,6 +104,7 @@ def plot_hr_panel(
 
 
 def main() -> None:
+    """Align N2 ECG segments with YASA spindles and render the 2x2 correlation figure."""
     df_n2 = align_ecg_segments_with_spindles().query("hypno == 2").copy()
     print(f"Aligned N2 segments: n={len(df_n2)} (fast={int(df_n2['fast_count'].sum())}, slow={int(df_n2['slow_count'].sum())})")
 
@@ -125,10 +161,12 @@ def main() -> None:
     ax_hf.legend(loc="upper right", fontsize=8.2, framealpha=0.9)
 
     # Panel D: Forced Desynchrony Trajectory (SP2 -> SP8)
+    # Highlight SP5 (mid-protocol circadian nadir / peak desynchrony)
     ax_fd.axvspan(4.75, 5.25, color="#e0e0e0", alpha=0.45, zorder=0, label="SP5 (mid-protocol)")
     ep_rows = []
     for subj in SUBJECT_COLORS:
         rows = []
+        # Aggregate N2 segments per sleep episode (SP2..SP8) using duration-weighted HR and total counts/min
         for sp, g in df_n2[df_n2["subject"] == subj].groupby("sp"):
             dur_min = g["length"].sum() / 60.0
             rows.append(
@@ -141,6 +179,7 @@ def main() -> None:
                 }
             )
         ndf = pd.DataFrame(rows).sort_values("sp")
+        # Z-score each trajectory within-subject across SP2..SP8 so HR and spindle densities share one y-scale
         for c in ("hr", "fast", "slow"):
             ndf[f"z_{c}"] = safe_zscore(ndf[c])
         ep_rows.append(ndf)
@@ -152,6 +191,7 @@ def main() -> None:
         ("z_slow", BAND_COLORS["slow"], "-", "s", f"Slow <{FAST_CUTOFF_HZ:.0f} Hz (mean ± subj)"),
         ("z_hr", "#1e293b", "--", "^", "N2 Mean HR (mean ± subj)"),
     ]:
+        # Thin faint lines show each individual participant; thick line with markers shows the N=2 mean
         for _, g in fd_df.groupby("subj"):
             ax_fd.plot(g["sp"], g[col], color=color, ls=ls, lw=1.1, alpha=0.28)
         ax_fd.plot(fd_mean["sp"], fd_mean[col], color=color, ls=ls, marker=mk, lw=2.3, ms=6.2, label=label)

@@ -1,9 +1,15 @@
 """
 Excess Infra Power (EIP) of all spindles on C3, NREM2
 =====================================================
-Same method as fsa.py (see infraslow.py), plus:
-  - automatic peak ISO frequency / period
-  - longest clean N2 time trace showing the slowly changing spindle rate
+Same binary Welch PSD + permutation method as `fsa.py` (see `infraslow.py`), plus:
+  - Automatic peak infraslow oscillation (ISO) frequency & period in 5–50 mHz
+  - Integrated positive EIP (0–35 mHz)
+  - Longest clean N2 binary spindle train with 10 s Gaussian-smoothed spindle rate (/min)
+
+Inputs:
+    `BB0008_SP2.edf` (256 Hz C3 EEG in uV) + `.hypart` + pre-exported YASA spindle CSV.
+Outputs:
+    `outputs/figures/infraslow/excess_infra_power.png`.
 """
 
 import sys
@@ -24,12 +30,13 @@ from initial_edf_parsing.spindles.spindles import load_yasa_spindles_csv
 
 
 def main() -> None:
-    # 1. Settings
+    """Computes C3 N2 Excess Infra Power and renders the 3-panel summary figure."""
+    # 1. Settings: 4 Hz binary spindle signal on C3 in BB0008_SP2
     edf_name = "BB0008_SP2.edf"
     channel = "C3"
-    fs_down = 4  # rate of the binary spindle signal
+    fs_down = 4  # rate of the binary spindle signal (Hz)
 
-    # 2. Load data & pre-exported YASA spindles
+    # 2. Load recording annotations & pre-exported clean N2 YASA spindles (uV / Hz)
     signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
     is_n2 = (hypnogram == 2) & (artefacts[:, art_idx] == 0)
 
@@ -37,13 +44,13 @@ def main() -> None:
     spindles = load_yasa_spindles_csv(edf_name, fs, allowed_stages={"N2"})
     print(f"{len(spindles)} clean N2 YASA spindles loaded from CSV ({channel})")
 
-    # 3. Excess infra power
+    # 3. Compute Excess Infra Power: EIP(f) = PSD_orig(f) / PSD_perm(f) - 1
     res = compute_eip(spindles, is_n2, fs, fs_down=fs_down)
     f, eip = res["f"], res["eip"]
     segments = res["segments"]
     print(f"Analysed {len(segments)} segments ({sum(map(len, segments)) / fs_down / 60:.1f} min)")
 
-    # Peak in the 5-50 mHz infraslow band
+    # Locate peak ISO frequency in the 5-50 mHz band and integrate positive EIP (0-35 mHz)
     f_mhz = f * 1000
     iso = (f_mhz >= 5) & (f_mhz <= 50)
     peak_f = float(f_mhz[iso][np.argmax(eip[iso])])
@@ -55,7 +62,7 @@ def main() -> None:
         f"peak EIP {peak_val:.3f} | integrated EIP {int_eip:.2f}"
     )
 
-    # 4. Plot
+    # 4. Plot 2x2 GridSpec (top: 3-60 mHz PSD & EIP; bottom: full-width binary train + rate)
     fig = plt.figure(figsize=(14, 8))
     gs = fig.add_gridspec(2, 2, height_ratios=[1.2, 1])
     show = (f_mhz >= 3) & (f_mhz <= 60)
@@ -103,12 +110,13 @@ def main() -> None:
     ax2.grid(True, linestyle="--", alpha=0.3)
     ax2.legend(loc="lower right")
 
-    # Panel C: longest clean N2 segment (up to 500 s) + smoothed spindle rate
+    # Panel C: longest clean N2 segment (capped at 500 s) + 10 s Gaussian-smoothed spindle rate
     ax3 = fig.add_subplot(gs[1, :])
     longest_seg = max(segments, key=len)
     seg = longest_seg[: 500 * fs_down]
     dur_s = int(round(len(seg) / fs_down))
     t = np.arange(len(seg)) / fs_down
+    # Convolve binary spindle onsets with a normalized 60 s Gaussian kernel (SD = 10 s), then scale to /min
     kernel = gaussian(60 * fs_down, std=10 * fs_down)  # 10 s Gaussian smoothing
     onsets = np.diff(seg, prepend=0) > 0  # True at the first sample of each spindle
     rate = np.convolve(onsets, kernel / kernel.sum(), mode="same") * fs_down * 60  # spindles per minute

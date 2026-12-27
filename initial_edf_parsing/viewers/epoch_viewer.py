@@ -1,9 +1,20 @@
 """
 Interactive PSG Epoch & Sleep Spindle Viewer
 ============================================
-Multi-recording 30 s epoch browser backed by pre-exported YASA CSV spindles
-(`outputs/spindles_csv/yasa/<stem>.csv`) with optional live Custom / Dip-Bridged
-overlay (`--compare-custom` or press `C` / `1` / `2`).
+Multi-recording 30-second epoch browser backed by pre-exported YASA CSV spindles
+(`outputs/spindles_csv/yasa/<stem>.csv`) with optional live Standard Custom /
+Dip-Bridged detector overlay (`--compare-custom` or press `C` / `1` / `2`).
+
+Inputs:
+    - EDF recordings in `DATA_DIR` (256 Hz EEG in µV, EKG in mV, hypnogram,
+      per-channel artifact flags) loaded via `load_recording` and `load_ecg`.
+    - YASA spindle CSVs (auto-exported if missing when `overwrite=False`).
+
+Layout (4 stacked panels):
+    1. Full-night hypnogram with red artifact bars and blue current-epoch cursor.
+    2. 30 s raw EEG (µV) colored by sleep stage, with spindle & artifact overlays.
+    3. 30 s 11–16 Hz sigma signal + Hilbert amplitude envelope (µV) + 1.5/2.0 SD lines.
+    4. 30 s filtered EKG (0.5–40 Hz, mV) with detected R-peaks and epoch HR (bpm).
 """
 
 import argparse
@@ -42,6 +53,7 @@ from initial_edf_parsing.spindles.spindles import (
 
 
 def _resolve_rec_index(edf_names: list[str], target: str | None) -> int:
+    """Resolve CLI `--recording` (filename or stem) to an index in `edf_names`."""
     if target is None:
         return edf_names.index("BB0008_SP2.edf") if "BB0008_SP2.edf" in edf_names else 0
     for i, name in enumerate(edf_names):
@@ -53,6 +65,7 @@ def _resolve_rec_index(edf_names: list[str], target: str | None) -> int:
 
 
 def main() -> None:
+    """Launch the interactive Matplotlib 30 s epoch & spindle viewer."""
     parser = argparse.ArgumentParser(
         description="Interactive 30 s PSG epoch & spindle viewer."
     )
@@ -77,6 +90,7 @@ def main() -> None:
     epoch_sec = 30
     min_channels_threshold = 5
 
+    # Mutable GUI state dictionary shared across all button/keyboard callbacks.
     state = {
         "rec_idx": _resolve_rec_index(edf_names, args.recording),
         "epoch": 0,
@@ -113,6 +127,7 @@ def main() -> None:
     }
 
     def ensure_custom_spindles() -> None:
+        """Lazily run Standard Custom & Dip-Bridged detectors on the current recording."""
         if (
             state["custom_spindles"] is not None
             and state["bridged_spindles"] is not None
@@ -120,6 +135,7 @@ def main() -> None:
             return
         env = state["envelope"]
         is_n2 = state["is_n2"]
+        # Compute clean-N2 envelope baseline mean & SD for threshold reference lines.
         env_mean = float(np.mean(env[is_n2]))
         env_std = float(np.std(env[is_n2]))
         state["sigma_thresh"] = env_mean + 1.5 * env_std
@@ -132,6 +148,7 @@ def main() -> None:
         )
 
     def load_current_recording() -> None:
+        """Load EEG, EKG, hypnogram, artifacts, and YASA CSV spindles for `state['rec_idx']`."""
         edf_name = edf_names[state["rec_idx"]]
         state["edf_name"] = edf_name
         print(f"Loading {edf_name} ({channel}), EKG & YASA spindle CSV...")
@@ -144,16 +161,20 @@ def main() -> None:
                 f"Sampling rate mismatch for {edf_name}: EEG={fs} vs EKG={ecg_data['fs']}"
             )
 
+        # Precompute 11-16 Hz sigma bandpass and Hilbert envelope for the whole night.
         sos = butter(4, (11, 16), btype="bandpass", fs=fs, output="sos")
         sigma = sosfiltfilt(sos, signal)
         envelope = np.abs(hilbert(sigma))
 
+        # Reshape sample-level artifact mask into (n_epochs, epoch_len) to flag any
+        # 30 s epoch containing at least one artifacted sample.
         epoch_len = fs * epoch_sec
         n_epochs = len(signal) // epoch_len
         ep_art = art_mask[: n_epochs * epoch_len].reshape(n_epochs, epoch_len)
         art_epochs = np.any(ep_art, axis=1)
         n_art = int(np.sum(art_epochs))
 
+        # Export YASA CSV if not yet cached on disk, then load it for fast browsing.
         export_spindles_for_recording(edf_name, channel=channel, overwrite=False)
         yasa_sp = load_yasa_spindles_csv(edf_name, fs, base_dir=SPINDLES_CSV_DIR)
 
@@ -178,6 +199,7 @@ def main() -> None:
                 "art_epochs": art_epochs,
                 "n_art_epochs": n_art,
                 "art_pct": (n_art / n_epochs * 100.0) if n_epochs else 0.0,
+                # (start_epoch, duration_epochs) tuples for broken_barh hypnogram overlay.
                 "art_intervals": [(s, e - s) for s, e in contiguous_runs(art_epochs)],
                 "yasa_spindles": yasa_sp,
                 "custom_spindles": None,
@@ -188,6 +210,7 @@ def main() -> None:
             ensure_custom_spindles()
 
     def active_yasa() -> list[dict]:
+        """Return YASA spindles, optionally filtered to >= `min_channels_threshold` channels."""
         sp = state["yasa_spindles"]
         if not state["filter_min_ch"]:
             return sp
@@ -200,6 +223,7 @@ def main() -> None:
     )
     plt.subplots_adjust(bottom=0.15, top=0.95, hspace=0.35)
 
+    # Cache persistent Matplotlib Line2D/axvline/broken_barh artists for fast in-place updates.
     artists = {
         "highlights": [],
         "hyp_cursor": None,
@@ -214,6 +238,7 @@ def main() -> None:
     }
 
     def update_hyp_title() -> None:
+        """Refresh the hypnogram panel title with active YASA spindle counts."""
         y_act = len(active_yasa())
         mode_tag = (
             f">={min_channels_threshold} Ch" if state["filter_min_ch"] else "All 1+ Ch"
@@ -225,6 +250,7 @@ def main() -> None:
         )
 
     def sync_thresh_lines() -> None:
+        """Add or remove the 1.5 SD and 2.0 SD horizontal threshold lines on `ax_sig`."""
         while artists["thresh_lines"]:
             artists["thresh_lines"].pop().remove()
         if (state["show_custom"] or state["show_bridged"]) and state[
@@ -251,10 +277,12 @@ def main() -> None:
         ax_sig.legend(loc="upper right", fontsize=8, ncol=4)
 
     def rebuild_recording_axes() -> None:
+        """Clear and reconstruct all 4 axes whenever a new EDF recording is loaded."""
         for ax in (ax_hyp, ax_eeg, ax_sig, ax_ecg):
             ax.clear()
         artists["thresh_lines"].clear()
 
+        # Sample one stage code per 30 s epoch and map to hypnogram Y-axis positions.
         n_epochs = state["n_epochs"]
         epoch_len = state["epoch_len"]
         hyp_codes = state["hypnogram"][: n_epochs * epoch_len : epoch_len]
@@ -353,18 +381,21 @@ def main() -> None:
         ax_ecg.legend(loc="upper right", fontsize=8, ncol=2)
 
     def draw_spindle_spans(spindles, start, end, y_pos, tag, fixed_colors=None) -> int:
+        """Overlay shaded spindle spans and label badges on `ax_eeg` and `ax_sig` for `[start, end)`."""
         fs = state["fs"]
         count = 0
         compare_mode = state["show_custom"] or state["show_bridged"]
         for sp in spindles:
             if sp["end"] > start and sp["start"] < end:
                 count += 1
+                # Clip spindle boundaries to the visible 30 s epoch [0, epoch_sec].
                 s_t = max(0.0, (sp["start"] - start) / fs)
                 e_t = min(float(epoch_sec), (sp["end"] - start) / fs)
                 if fixed_colors is not None:
                     face, edge = fixed_colors
                     lbl = f"{tag} Spindle" if count == 1 else ""
                 else:
+                    # Color-code YASA spindles by slow (<13 Hz) vs. fast (>=13 Hz) frequency.
                     is_slow = sp["freq"] < REF_CUTOFF_HZ
                     face = "#dbeafe" if is_slow else "#ffedd5"
                     edge = SLOW_COLOR if is_slow else FAST_COLOR
@@ -406,6 +437,8 @@ def main() -> None:
         return count
 
     def update_view() -> None:
+        """Update all traces, overlays, legends, and titles for the current epoch."""
+        # Remove transient per-epoch overlays (spindle spans, artifact bands, text badges).
         while artists["highlights"]:
             try:
                 artists["highlights"].pop().remove()
@@ -422,6 +455,7 @@ def main() -> None:
         y_lim = state["y_lim"]
         ecg_y_lim = state["ecg_y_lim"]
 
+        # Update line data in place (much faster than clearing and re-plotting).
         artists["hyp_cursor"].set_xdata([ep, ep])
         artists["eeg_line"].set_ydata(state["signal"][start:end])
         artists["eeg_line"].set_color(STAGE_COLORS.get(stage, "#1f77b4"))
@@ -523,10 +557,12 @@ def main() -> None:
         fig.canvas.draw_idle()
 
     def step_epoch(delta: int) -> None:
+        """Advance or rewind by `delta` epochs (clamped to `[0, n_epochs - 1]`)."""
         state["epoch"] = int(np.clip(state["epoch"] + delta, 0, state["n_epochs"] - 1))
         update_view()
 
     def step_recording(delta: int) -> None:
+        """Switch to the next (`+1`) or previous (`-1`) EDF recording (wraps around)."""
         state["rec_idx"] = (state["rec_idx"] + delta) % len(edf_names)
         state["epoch"] = 0
         artists["highlights"].clear()
@@ -535,6 +571,7 @@ def main() -> None:
         update_view()
 
     def jump_spindle(direction: int = 1) -> None:
+        """Jump to the next (`+1`) or previous (`-1`) epoch containing any visible spindle."""
         pool = active_yasa() if state["show_yasa"] else []
         if state["show_custom"] and state["custom_spindles"]:
             pool = pool + state["custom_spindles"]
@@ -556,6 +593,7 @@ def main() -> None:
                 return
 
     def jump_artifact(direction: int = 1) -> None:
+        """Jump to the next (`+1`) or previous (`-1`) epoch containing an artifact."""
         rng = (
             range(state["epoch"] + 1, state["n_epochs"])
             if direction > 0
@@ -568,6 +606,7 @@ def main() -> None:
                 return
 
     def toggle_custom(_event=None, mode: str = "both") -> None:
+        """Toggle Standard Custom (`1`), Dip-Bridged (`2`), or both (`C`) overlays."""
         if mode == "both":
             target = not (state["show_custom"] or state["show_bridged"])
             state["show_custom"] = target
@@ -585,11 +624,13 @@ def main() -> None:
         update_view()
 
     def toggle_yasa(_event=None) -> None:
+        """Toggle YASA spindle overlay visibility."""
         state["show_yasa"] = not state["show_yasa"]
         btn_yasa.label.set_text(f"YASA: {'ON' if state['show_yasa'] else 'OFF'}")
         update_view()
 
     def toggle_artifacts(_event=None) -> None:
+        """Toggle red artifact shading on both the hypnogram and EEG panel."""
         state["show_artifacts"] = not state["show_artifacts"]
         artists["art_span_col"].set_visible(state["show_artifacts"])
         artists["art_bar_col"].set_visible(state["show_artifacts"])
@@ -600,6 +641,7 @@ def main() -> None:
         update_view()
 
     def toggle_min_ch(_event=None) -> None:
+        """Toggle filtering YASA spindles to >= `min_channels_threshold` channels."""
         state["filter_min_ch"] = not state["filter_min_ch"]
         btn_min_ch.label.set_text(
             f">={min_channels_threshold} Ch: {'ON' if state['filter_min_ch'] else 'OFF'}"
@@ -609,11 +651,13 @@ def main() -> None:
         update_view()
 
     def on_click(event) -> None:
+        """Jump directly to the clicked epoch when clicking inside the hypnogram."""
         if event.inaxes is ax_hyp and event.xdata is not None:
             state["epoch"] = int(np.clip(event.xdata, 0, state["n_epochs"] - 1))
             update_view()
 
     def on_key(event) -> None:
+        """Handle keyboard shortcuts for epoch/recording navigation, scaling, and toggles."""
         if event.key in ("right", "d"):
             step_epoch(1)
         elif event.key in ("left", "a"):

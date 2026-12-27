@@ -1,4 +1,22 @@
-"""Compute artifact-free N2 spindle/HRV coupling by stable segment."""
+"""Compute artifact-free N2 spindle/HRV coupling by stable segment or fixed window.
+
+Splits each recording's Stage N2 sleep into either contiguous N2 bouts
+(default) or non-overlapping fixed windows (``--window-sec >= 300``), runs
+NeuroKit2 ECG HRV extraction on each interval, counts YASA fast (>=13 Hz) and
+slow (<13 Hz) spindles per clean EEG minute, and computes within-recording
+Spearman correlations across 4 spindle-HRV pairings.
+
+Inputs:
+  - Raw EDFs (``edf_files`` or ``--edf``) with ECG and EEG channels.
+  - ``SPINDLES_CSV_DIR / "yasa/<stem>.csv"``: YASA spindle detections.
+  - ``DEFAULT_ECG_ANALYSIS_CONFIG``: NeuroKit2 ECG pipeline JSON config.
+
+Outputs:
+  - ``ECG_CSV_DIR / "<output_stem>.csv"``: Per-interval features & quality flags.
+  - ``REPORTS_DIR / "<output_stem>_by_night.csv"``: Within-recording Spearman rho.
+  - ``REPORTS_DIR / "<output_stem>_by_subject.csv"``: Descriptive subject medians.
+  - ``ECG_FIG_DIR / "<output_stem>.png"``: 2x2 episode-trajectory plot.
+"""
 
 import argparse
 import re
@@ -29,6 +47,7 @@ from initial_edf_parsing.core.reading_working import (
     load_recording,
     read_edf,
 )
+# Four (EEG spindle density, ECG HRV metric, display label) pairs evaluated per night
 PAIRINGS = (
     ("fast_density_per_min", "log10_hf_power", "Fast spindle density vs. log10 HF-HRV"),
     ("slow_density_per_min", "log10_hf_power", "Slow spindle density vs. log10 HF-HRV"),
@@ -45,6 +64,14 @@ def _respiration_label(edf_path: Path) -> str:
 
 
 def _load_n2_spindles(stem: str) -> pd.DataFrame:
+    """Load YASA spindle detections for ``stem`` filtered to Stage N2 with midpoint time.
+
+    Args:
+        stem: Recording stem (e.g., ``"BB0008_SP2"``).
+
+    Returns:
+        DataFrame with ``mid_s`` (spindle midpoint in seconds) and ``frequency_Hz``.
+    """
     path = SPINDLE_DIR / "yasa" / f"{stem}.csv"
     if not path.is_file():
         raise FileNotFoundError(f"Missing YASA spindle detections for {stem}: {path}")
@@ -71,9 +98,19 @@ def _load_n2_spindles(stem: str) -> pd.DataFrame:
 def _summarize_by_night(
     intervals: pd.DataFrame, recordings: list[str]
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Compute within-recording Spearman correlations and participant-level medians.
+
+    Args:
+        intervals: Per-interval feature DataFrame from ``analyze_recording()``.
+        recordings: Ordered list of recording stems to summarize.
+
+    Returns:
+        ``(by_night, by_subject)`` DataFrames.
+    """
     usable = intervals.loc[intervals["usable_segment"].eq(1)].copy()
     hf_power = pd.to_numeric(usable["hf_power"], errors="coerce")
     usable["log10_hf_power"] = np.nan
+    # Only log-transform strictly positive HF power from >=300 s frequency-eligible intervals
     positive_hf = hf_power.gt(0) & usable["frequency_hrv_eligible"]
     usable.loc[positive_hf, "log10_hf_power"] = np.log10(
         hf_power.loc[positive_hf]
@@ -87,6 +124,7 @@ def _summarize_by_night(
         group = usable.loc[usable["recording"].eq(recording)]
         for x_col, y_col, label in PAIRINGS:
             paired = group[[x_col, y_col]].replace([np.inf, -np.inf], np.nan).dropna()
+            # Require >=3 intervals and non-constant x/y to compute a valid Spearman rho
             rho = (
                 float(spearmanr(paired[x_col], paired[y_col]).statistic)
                 if len(paired) >= 3
@@ -131,10 +169,19 @@ def _plot_night_correlations(
     window_sec: int | None,
     max_eeg_artifact_frac: float,
 ) -> None:
+    """Render and save the 2x2 episode-by-episode Spearman rho trajectory plot.
+
+    Args:
+        by_night: Per-recording Spearman summary DataFrame from ``_summarize_by_night``.
+        path: Output PNG path.
+        window_sec: Fixed window duration in seconds, or ``None`` for full N2 bouts.
+        max_eeg_artifact_frac: Maximum tolerated EEG artifact fraction per interval.
+    """
     fig, axes = plt.subplots(2, 2, figsize=(13.2, 8.6), sharex=True, sharey=True)
     xticks = sorted(by_night["recording_number"].unique())
     for ax, (_, _, label) in zip(axes.flat, PAIRINGS):
         sub = by_night.loc[by_night["comparison"].eq(label)].copy()
+        # Highlight SP5 (mid-protocol forced-desynchrony episode)
         ax.axvspan(4.75, 5.25, color="#e2e8f0", alpha=0.40, zorder=0)
         for subject, group in sub.groupby("subject"):
             group = group.sort_values("recording_number")
@@ -162,6 +209,7 @@ def _plot_night_correlations(
                 label=lbl,
                 zorder=3,
             )
+            # Scale scatter marker area proportionally to the number of intervals n
             sizes = np.clip(26.0 + 2.2 * n_vals, 30.0, 115.0)
             ax.scatter(
                 x_vals,
@@ -203,6 +251,19 @@ def analyze_recording(
     eeg_channel: str,
     max_eeg_artifact_frac: float = 0.20,
 ) -> list[dict]:
+    """Extract N2 intervals, run ECG HRV analysis, and compute spindle densities for one EDF.
+
+    Args:
+        edf_path: Path to the EDF recording.
+        window_sec: Fixed window duration in seconds (``>= 300``), or ``None`` to
+            analyze each contiguous N2 bout as a single interval.
+        eeg_channel: EEG channel label for artifact masking (e.g., ``"C3"``).
+        max_eeg_artifact_frac: Maximum tolerated EEG artifact fraction per interval
+            (``0.0`` splits bouts at every artifact sample).
+
+    Returns:
+        List of per-interval metric dictionaries.
+    """
     stem = edf_path.stem
     subject, recording_part = stem.split("_SP", maxsplit=1)
     recording_number = int(recording_part)
@@ -231,6 +292,7 @@ def analyze_recording(
     respiration_channel = _respiration_label(edf_path)
     is_n2 = hypnogram == 2
     clean_eeg = artefacts[:, art_idx] == 0
+    # When strict zero-artifact splitting is requested, split N2 bouts at every artifact sample
     base_mask = (is_n2 & clean_eeg) if max_eeg_artifact_frac == 0.0 else is_n2
 
     rows = []
@@ -257,8 +319,10 @@ def analyze_recording(
             eeg_usable = (clean_eeg_s >= 30.0) and (
                 eeg_artifact_fraction <= max_eeg_artifact_frac
             )
+            # Normalize spindle counts by clean EEG minutes (not raw duration) to avoid artifact bias
             clean_eeg_min = clean_eeg_s / 60.0
 
+            # Standard 5-minute (300 s) minimum required for reliable LF/HF frequency-domain HRV
             frequency_hrv_eligible = duration_s >= 300.0
             in_window = (spindle_mid >= start_s) & (spindle_mid < end_s)
             n_fast = int(np.sum(in_window & (spindle_freq >= 13.0)))
@@ -322,6 +386,7 @@ def analyze_recording(
 
 
 def main() -> None:
+    """Parse CLI arguments, run N2 spindle-HRV coupling analysis, and save CSVs + plot."""
     parser = argparse.ArgumentParser(
         description=(
             "Align spindle density and ECG-derived HRV over complete, stable "

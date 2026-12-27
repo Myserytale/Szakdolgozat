@@ -1,4 +1,32 @@
-"""ECG tachogram, HRV-segment alignment, EDR, and spindle/slow-wave coupling."""
+"""ECG tachogram, HRV-segment alignment, EDR, and spindle/slow-wave coupling.
+
+Core library module for the ``initial_edf_parsing/ecg/`` analysis and plotting
+scripts. Provides four main capabilities:
+  1. Per-night HRV normalization (``load_per_night_hypno_ecg``): loads the
+     34-subject / 230-night segment HRV CSV, flags suspect T-wave double-count
+     segments, and computes global, per-subject, per-night, and duration-
+     weighted z-scores plus same-night N2 baseline deltas.
+  2. Artifact-cleaned tachogram & EDR extraction (``extract_clean_tachogram``,
+     ``extract_tachogram_from_beats``, ``extract_edr_from_beats``): cleans
+     R-peak timestamps with NeuroKit2 Kubios artifact correction, resamples IHR
+     (bpm) and R-R interval (ms) onto a uniform time grid, or reconstructs
+     ECG-Derived Respiration (0.16–0.38 Hz) purely from beat-by-beat QRS R–S
+     amplitude (uV, zero bpm used).
+  3. Segment & infraslow EEG–ECG coupling (``align_ecg_segments_with_spindles``,
+     ``compute_micro_and_infraslow``): aligns YASA fast/slow spindles to HRV
+     segments and computes 0.006–0.04 Hz infraslow sigma–HR cross-correlation
+     and Welch PSDs across all 14 EDFs.
+  4. EDR respiratory phase-locking & SWA coupling (``compute_edr_spindle_and_swa``):
+     tests fast/slow spindle phase-locking to CDF-uniformized EDR phase against
+     local ±5–15 s jitter surrogates, and relates 90 s breathing steadiness to
+     slow-wave activity.
+
+Inputs:
+  - ``ECG_HYP_34_CSV`` / ``ECG_HYP_CSV`` (NeuroKit2 segment HRV CSVs)
+  - ``ECG_MORPHOLOGY_CSV_DIR/*.csv`` (beat-level R-peaks and QRS amplitudes)
+  - ``SPINDLES_CSV_DIR/yasa/*.csv``, ``SLOW_WAVES_CSV_DIR/*.csv``, ``HYPART_DIR/*.hypart``,
+    ``BED_WAKE_CSV``, and raw EDFs (EEG channels P3/C3 for envelopes/demo).
+"""
 
 from pathlib import Path
 import warnings
@@ -76,15 +104,29 @@ def load_per_night_hypno_ecg(
     ecg_csv_path: Path = ECG_HYP_34_CSV,
     filter_twave_double_count: bool = False,
 ) -> pd.DataFrame:
-    """Loads 34-subject SWS-merged ECG/HRV segments and adds global, per-subject, and per-night z-scores."""
+    """Load 34-subject SWS-merged ECG/HRV segments and add multi-level normalizations.
+
+    Args:
+        ecg_csv_path: Path to the 34-subject segment HRV CSV (default
+            ``ECG_HYP_34_CSV``).
+        filter_twave_double_count: If True, drop segments suspected of T-wave
+            double-counting (``mean_hr_bpm > 95`` and ``rmssd_ms > 120``).
+
+    Returns:
+        DataFrame of usable segments with derived HRV ratios, stage labels,
+        4 normalization tiers (``z_global_*``, ``z_subj_*``, ``z_night_*``,
+        ``z_night_w_*``), and physical-unit deltas relative to same-night N2.
+    """
     df = pd.read_csv(ecg_csv_path)
     df = df[(df["usable_segment"] == 1) & (df["hypno"].isin(AASM_STAGE_MAP))].copy()
     df = df.replace([np.inf, -np.inf], np.nan)
 
+    # Heuristic flag for T-wave double-counting (artificially doubles HR and inflates RMSSD)
     df["is_twave_suspect"] = (df["mean_hr_bpm"] > 95.0) & (df["rmssd_ms"] > 120.0)
     if filter_twave_double_count:
         df = df[~df["is_twave_suspect"]].copy()
 
+    # Derived Poincaré vagal/sympathetic ratio and log10 spectral HRV metrics
     df["sd1_sd2"] = np.where(
         df["poincare_sd2"] > 0, df["poincare_sd1"] / df["poincare_sd2"], np.nan
     )
@@ -95,6 +137,7 @@ def load_per_night_hypno_ecg(
         df["hf_power"] > 0, np.log10(df["hf_power"].to_numpy(float)), np.nan
     )
     df["stage_label"] = df["hypno"].map(AASM_STAGE_MAP)
+    # Ordinal NREM depth (REM is NaN): Wake=0, N1=1, N2=2, SWS=3
     df["nrem_depth"] = df["hypno"].map({5: 0, 1: 1, 2: 2, 3: 3})
     df = df.reset_index(drop=True)
 
@@ -102,6 +145,7 @@ def load_per_night_hypno_ecg(
     lengths = df["length"].to_numpy(float)
 
     for col in NORM_METRICS:
+        # 4 z-score tiers: pooled global, per-subject, per-night, and duration-weighted per-night
         df[f"z_global_{col}"] = safe_zscore(df[col])
         df[f"z_subj_{col}"] = df.groupby("subject")[col].transform(safe_zscore)
         df[f"z_night_{col}"] = df.groupby(["subject", "sp"])[col].transform(safe_zscore)
@@ -131,6 +175,7 @@ def load_per_night_hypno_ecg(
                 )
         df[out_col] = ref_vals
 
+    # Physical-unit deviations from each night's own N2 baseline
     df["delta_hr_from_n2_bpm"] = df["mean_hr_bpm"] - df["night_n2_hr_bpm"]
     df["delta_log10_lf_hf_from_n2"] = df["log10_lf_hf"] - df["night_n2_log10_lf_hf"]
     df["pct_sd1_sd2_from_n2"] = np.where(
@@ -145,7 +190,7 @@ def load_per_night_hypno_ecg(
 # Normalization & signal utilities
 # ---------------------------------------------------------------------------
 def safe_zscore(s: pd.Series) -> pd.Series:
-    """Returns sample z-scores, or NaN when fewer than 2 finite values or zero variance."""
+    """Return sample z-scores, or all-NaN if fewer than 2 finite values or zero variance."""
     valid = s.dropna()
     sd = float(valid.std(ddof=1)) if len(valid) >= 2 else np.nan
     if np.isfinite(sd) and sd > 0:
@@ -154,7 +199,15 @@ def safe_zscore(s: pd.Series) -> pd.Series:
 
 
 def weighted_zscore(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
-    """Returns duration-weighted z-scores over finite positive-weight entries."""
+    """Return duration-weighted z-scores over finite positive-weight entries.
+
+    Args:
+        values: 1D array of metric values.
+        weights: 1D array of positive weights (e.g., segment durations in seconds).
+
+    Returns:
+        1D float64 array of weighted z-scores (``NaN`` for invalid entries).
+    """
     vals = np.asarray(values, dtype=np.float64)
     w = np.asarray(weights, dtype=np.float64)
     out = np.full(len(vals), np.nan, dtype=np.float64)
@@ -171,8 +224,9 @@ def weighted_zscore(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
 def _valid_span_mask(
     t_grid: np.ndarray, t_events: np.ndarray, max_gap_s: float
 ) -> np.ndarray:
-    """True inside [t_events[0], t_events[-1]] except across gaps exceeding `max_gap_s`."""
+    """Return boolean mask True inside ``[t_events[0], t_events[-1]]`` except across gaps > ``max_gap_s``."""
     mask = (t_grid >= t_events[0]) & (t_grid <= t_events[-1])
+    # Mask out any uniform-grid samples falling inside missing-beat gaps > max_gap_s
     for idx in np.where(np.diff(t_events) > max_gap_s)[0]:
         mask &= ~((t_grid > t_events[idx]) & (t_grid < t_events[idx + 1]))
     return mask
@@ -185,7 +239,19 @@ def masked_xcorr_lags(
     step: int = 1,
     min_valid: int = 30,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Lag-wise Pearson corr(x(t), y(t + lag)) over the overlapping (T - |lag|) window."""
+    """Compute lag-wise Pearson ``corr(x(t), y(t + lag))`` over the ``(T - |lag|)`` overlap.
+
+    Args:
+        x: 1D float reference signal.
+        y: 1D float target signal.
+        max_lag: Maximum absolute lag in samples (evaluates ``[-max_lag, +max_lag]``).
+        step: Sample step between consecutive lags (default 1).
+        min_valid: Minimum mutually finite samples required per lag.
+
+    Returns:
+        ``(lags, r_values)`` 1D float64 arrays. Negative lag means ``y`` leads ``x``;
+        positive lag means ``y`` lags ``x``.
+    """
     lags = np.arange(-max_lag, max_lag + 1, step, dtype=int)
     out = np.full(len(lags), np.nan, dtype=np.float64)
     n = min(len(x), len(y))
@@ -204,14 +270,25 @@ def masked_xcorr_lags(
 
 
 def smooth_derivative(sig: np.ndarray, sigma_s: float) -> np.ndarray:
-    """Computes a Gaussian-smoothed time derivative while masking NaN gaps."""
+    """Compute a Gaussian-smoothed time derivative while masking NaN gaps.
+
+    Args:
+        sig: 1D float signal (sampled at 1 Hz when ``sigma_s`` is in seconds).
+        sigma_s: Gaussian smoothing standard deviation in samples/seconds.
+
+    Returns:
+        1D float64 array of smoothed first derivatives, with ``NaN`` wherever
+        the Gaussian kernel's NaN-indicator weight exceeds 5%.
+    """
     valid = np.isfinite(sig)
     if np.sum(valid) < 10:
         return np.full_like(sig, np.nan, dtype=np.float64)
     idx = np.arange(len(sig), dtype=np.float64)
+    # Linearly interpolate across NaNs so gaussian_filter1d can convolve cleanly
     filled = np.interp(idx, idx[valid], sig[valid])
     deriv = gaussian_filter1d(filled, sigma=sigma_s, order=1, mode="nearest")
     if not np.all(valid):
+        # Measure how much invalid-sample weight bleeds into each time point, and mask >5%
         gap_dist = gaussian_filter1d(
             (~valid).astype(np.float64), sigma=sigma_s, mode="nearest"
         )
@@ -222,7 +299,7 @@ def smooth_derivative(sig: np.ndarray, sigma_s: float) -> np.ndarray:
 def _bandpass_sigma_envelope(
     sig_eeg: np.ndarray, fs: float, band: tuple[float, float], step: int, n_out: int
 ) -> np.ndarray:
-    """Computes a 4 s smoothed Hilbert power envelope for `band`, downsampled by `step`."""
+    """Compute a 4 s smoothed Hilbert power envelope for ``band``, downsampled by ``step``."""
     power = hilbert_envelope(sig_eeg, fs, band) ** 2
     roll_win = int(round(4.0 * fs))
     min_p = max(1, int(round(fs)))
@@ -248,7 +325,23 @@ def _tachogram_from_peak_times(
     interpolation_method: str = "linear",
     internal_fs: float = 256.0,
 ) -> dict:
-    """Cleans R-peak timestamps via NeuroKit2 (`signal_fixpeaks`) and interpolates HR/RR onto a uniform grid."""
+    """Clean R-peak timestamps via NeuroKit2 (``signal_fixpeaks``) and resample HR/RR uniformly.
+
+    Args:
+        t_peaks_s: 1D array of R-peak timestamps in seconds.
+        duration_s: Total recording duration in seconds.
+        fs_grid: Target uniform output grid sampling rate in Hz (default 4.0 Hz).
+        rr_bounds: Physiological ``(min_ms, max_ms)`` R-R interval bounds
+            (default ``(300.0, 2000.0)`` ms, i.e., 30–200 bpm).
+        max_gap_s: Maximum inter-beat gap (s) across which interpolation is trusted.
+        fixpeaks_method: NeuroKit2 peak-cleaning algorithm (default ``"Kubios"``).
+        interpolation_method: Interpolation passed to ``nk.ecg_rate`` / ``nk.signal_period``.
+        internal_fs: Integer-sample rate (Hz) used when calling ``nk.signal_fixpeaks``.
+
+    Returns:
+        Dict with ``t_grid`` (s), ``ihr_bpm`` (bpm), ``rr_ms`` (ms),
+        ``valid_grid_mask`` (bool), and ``good_fraction`` (0–1).
+    """
     t_raw = np.asarray(t_peaks_s, dtype=np.float64).ravel()
     t_raw = t_raw[np.isfinite(t_raw)]
     n_grid = int(np.floor(float(duration_s) * float(fs_grid)))
@@ -264,6 +357,7 @@ def _tachogram_from_peak_times(
     if len(t_raw) < 3 or n_grid == 0:
         return empty
 
+    # Convert peak times (s) to integer sample indices for NeuroKit2 iterative Kubios cleaning
     peaks_samples = np.rint(t_raw * float(internal_fs)).astype(np.int64)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -277,6 +371,7 @@ def _tachogram_from_peak_times(
     if len(peaks_fixed) < 2:
         return empty
 
+    # Estimate fraction of original beats free of ectopic/missed/extra/longshort flags
     n_artifacts = (
         sum(
             len(artifacts.get(k, ()))
@@ -287,6 +382,7 @@ def _tachogram_from_peak_times(
     )
     good_fraction = float(np.clip(1.0 - n_artifacts / max(len(t_raw), 1), 0.0, 1.0))
 
+    # Map cleaned peak indices onto the target uniform grid and interpolate IHR (bpm) & RR (ms)
     peaks_grid = peaks_fixed.astype(np.float64) * (float(fs_grid) / float(internal_fs))
     peaks_grid = peaks_grid[(peaks_grid >= 0.0) & (peaks_grid < float(n_grid))]
     if len(peaks_grid) < 2:
@@ -313,6 +409,7 @@ def _tachogram_from_peak_times(
         * 1000.0
     )
 
+    # Mask out long beat-drop gaps and any non-physiological R-R intervals
     mask = _valid_span_mask(t_grid, t_raw, max_gap_s)
     mask &= np.isfinite(rr_grid) & (rr_grid >= rr_bounds[0]) & (rr_grid <= rr_bounds[1])
     ihr_grid[~mask], rr_grid[~mask] = np.nan, np.nan
@@ -334,7 +431,7 @@ def extract_tachogram_from_beats(
     fixpeaks_method: str = "Kubios",
     interpolation_method: str = "linear",
 ) -> dict:
-    """Builds a clean uniform-grid HR/RR tachogram directly from an `ecg_morphology_csv` DataFrame."""
+    """Build a clean uniform-grid HR/RR tachogram directly from an ``ecg_morphology_csv`` DataFrame."""
     t_peaks = beats_df["R_peak_s"].to_numpy(dtype=np.float64)
     dur = (
         float(duration_s)
@@ -362,7 +459,7 @@ def extract_clean_tachogram(
     fixpeaks_method: str = "Kubios",
     interpolation_method: str = "linear",
 ) -> dict:
-    """Builds a clean uniform-grid HR/RR tachogram from integer R-peak sample indices."""
+    """Build a clean uniform-grid HR/RR tachogram from integer R-peak sample indices."""
     t_peaks = np.asarray(rpeaks, dtype=np.float64).ravel() / float(fs)
     return _tachogram_from_peak_times(
         t_peaks,
@@ -381,8 +478,23 @@ def extract_edr_from_beats(
     duration_s: float | None = None,
     fs_grid: float = 8.0,
 ) -> dict:
-    """Reconstructs continuous ECG-Derived Respiration (0.16-0.38 Hz) from CSV QRS R-S amplitudes (zero bpm)."""
+    """Reconstruct continuous ECG-Derived Respiration (0.16–0.38 Hz) from QRS R–S height.
+
+    Uses beat-by-beat ``(R_mV - S_mV) * 1000`` (in uV) — no heart rate / bpm
+    information enters the respiratory signal.
+
+    Args:
+        beats_df: Beat DataFrame with ``R_peak_s``, ``R_mV``, ``S_mV``, ``RR_ms``.
+        duration_s: Total recording duration (s); defaults to last beat time.
+        fs_grid: Uniform EDR resampling rate in Hz (default 8.0 Hz).
+
+    Returns:
+        Dict with ``t_grid`` (s), ``edr_uv`` (cubic-interpolated QRS height,
+        NaN across >5 s gaps), ``edr_bp_uv`` (0.16–0.38 Hz bandpass wave),
+        ``raw_phase`` (Hilbert angle in radians), and cleaned beat arrays.
+    """
     t_beats = beats_df["R_peak_s"].to_numpy(dtype=np.float64)
+    # Convert QRS R-S amplitude from mV to uV
     qrs_uv = (
         beats_df["R_mV"].to_numpy(dtype=np.float64)
         - beats_df["S_mV"].to_numpy(dtype=np.float64)
@@ -393,6 +505,7 @@ def extract_edr_from_beats(
     n_grid = int(np.floor(dur * float(fs_grid)))
     t_grid = np.arange(n_grid, dtype=np.float64) / float(fs_grid)
 
+    # Keep beats with finite values and physiological R-R intervals (350–1800 ms)
     plausible = (
         np.isfinite(t_beats)
         & np.isfinite(rr_ms)
@@ -401,6 +514,7 @@ def extract_edr_from_beats(
         & (rr_ms <= 1800.0)
     )
     t_plaus, q_plaus, rr_plaus = t_beats[plausible], qrs_uv[plausible], rr_ms[plausible]
+    # Reject beat amplitude outliers (>35% away from local 21-beat rolling median)
     med21 = (
         pd.Series(q_plaus)
         .rolling(21, center=True, min_periods=5)
@@ -412,11 +526,13 @@ def extract_edr_from_beats(
     good_q = np.abs(q_plaus - med21) / np.maximum(med21, 1.0) < 0.35
 
     t_good, q_good, rr_good = t_plaus[good_q], q_plaus[good_q], rr_plaus[good_q]
+    # Cubic-spline interpolate discrete beat QRS heights onto the uniform 8 Hz grid
     edr_uv = interp1d(
         t_good, q_good, kind="cubic", bounds_error=False, fill_value=np.nan
     )(t_grid)
     edr_uv[~_valid_span_mask(t_grid, t_good, max_gap_s=5.0)] = np.nan
 
+    # Fill short gaps before zero-phase 0.16–0.38 Hz respiratory bandpass + Hilbert phase
     edr_fill = (
         pd.Series(edr_uv)
         .interpolate(limit=int(round(5.0 * fs_grid)))
@@ -446,7 +562,17 @@ def align_ecg_segments_with_spindles(
     subjects: tuple[str, ...] = ("BB0008", "BB0009"),
     ecg_csv_path: Path = ECG_HYP_CSV,
 ) -> pd.DataFrame:
-    """Aligns usable NeuroKit2 HRV segments with YASA total, slow (<13 Hz), and fast (>=13 Hz) spindles."""
+    """Align usable NeuroKit2 HRV segments with YASA slow (<13 Hz) and fast (>=13 Hz) spindles.
+
+    Args:
+        subjects: Tuple of subject IDs to include (default ``("BB0008", "BB0009")``).
+        ecg_csv_path: Path to the segment HRV CSV (default ``ECG_HYP_CSV``).
+
+    Returns:
+        DataFrame with one row per usable HRV segment, enriched with spindle
+        counts, densities (/min), mean amplitude/frequency, and within-stage /
+        within-night z-scores.
+    """
     df = pd.read_csv(ecg_csv_path)
     df = (
         df[df["subject"].isin(subjects) & (df["usable_segment"] == 1)]
@@ -454,6 +580,7 @@ def align_ecg_segments_with_spindles(
         .replace([np.inf, -np.inf], np.nan)
     )
     windows = load_bed_wake_windows(BED_WAKE_CSV)
+    # Period index counts 20-min (1200 s) blocks from lights-off; convert to seconds
     df["seg_start_rel_s"] = df["period"].astype(float) * 1200.0 + df["start"].astype(
         float
     )
@@ -491,6 +618,7 @@ def align_ecg_segments_with_spindles(
             else np.array([], float)
         )
 
+        # Match spindles whose midpoint falls inside each HRV segment [start, end)
         for idx, row in g.iterrows():
             m = (mid >= row["seg_start_rel_s"]) & (mid < row["seg_end_rel_s"])
             n_sp = int(np.sum(m))
@@ -517,6 +645,7 @@ def align_ecg_segments_with_spindles(
     df["log10_hf_power"] = np.where(
         df["hf_power"] > 0, np.log10(df["hf_power"].to_numpy(float)), np.nan
     )
+    # Add within-(subject, stage) and within-night z-scores for downstream correlations
     for col in (
         "spindle_density",
         "slow_density",
@@ -535,11 +664,21 @@ def compute_micro_and_infraslow(
     fs_grid: float = 4.0,
     eeg_channel: str = "P3",
 ) -> dict:
-    """Computes N2 vs. SWS HR infraslow PSD and night-level P3 sigma-HR xcorr (0.006-0.04 Hz).
+    """Compute N2 vs. SWS HR infraslow PSD and night-level P3 sigma–HR xcorr (0.006–0.04 Hz).
 
-    Reads R-peaks from `outputs/ecg_morphology_csv/` and EEG from EDF only for the P3 sigma envelope.
+    Reads R-peaks from ``outputs/ecg_morphology_csv/`` and EEG from EDF only for
+    the parietal sigma envelope.
+
+    Args:
+        fs_grid: Uniform sampling rate (Hz) for IHR and sigma envelopes (default 4.0 Hz).
+        eeg_channel: EEG channel label for fast/slow sigma envelopes (default ``"P3"``).
+
+    Returns:
+        Dict with ``f_mhz``, ``psd_hr_n2``, ``psd_hr_sws``, ``tau_s``,
+        ``xc_fast_nights``, ``xc_slow_nights``, and ``xc_surr_nights``.
     """
     max_lag = int(round(60.0 * fs_grid))
+    # 256 s Welch segments with 192 s (75%) overlap -> ~3.9 mHz frequency resolution
     nperseg = int(round(256.0 * fs_grid))
     noverlap = int(round(192.0 * fs_grid))
     sos_infra = butter(3, (0.006, 0.04), btype="bandpass", fs=fs_grid, output="sos")
@@ -558,6 +697,7 @@ def compute_micro_and_infraslow(
         ihr, vmask = tach["ihr_bpm"], tach["valid_grid_mask"]
         step = int(round(fs / fs_grid))
 
+        # 4 s smoothed Hilbert power envelopes for fast (13-15.5 Hz) & slow (11-13 Hz) sigma
         env_f = _bandpass_sigma_envelope(sig_eeg, fs, (13.0, 15.5), step, len(ihr))
         env_s = _bandpass_sigma_envelope(sig_eeg, fs, (11.0, 13.0), step, len(ihr))
 
@@ -574,6 +714,7 @@ def compute_micro_and_infraslow(
             f_psd = f_p
             psd_hr_n2.append(p_hr)
 
+            # Convert sigma power to dB before 0.006-0.04 Hz infraslow bandpass filtering
             f_inf = sosfiltfilt(
                 sos_infra, detrend(10.0 * np.log10(np.maximum(env_f[s0:s1], 1e-4)))
             )
@@ -583,6 +724,7 @@ def compute_micro_and_infraslow(
             hr_inf = sosfiltfilt(sos_infra, hr_seg)
             night_xf.append(masked_xcorr_lags(f_inf, hr_inf, max_lag, min_valid=10)[1])
             night_xs.append(masked_xcorr_lags(s_inf, hr_inf, max_lag, min_valid=10)[1])
+            # Time-reversed HR surrogate preserves HR autocorrelation while breaking true coupling
             night_xsur.append(
                 masked_xcorr_lags(f_inf, hr_inf[::-1], max_lag, min_valid=10)[1]
             )
@@ -628,10 +770,11 @@ def _collect_edr_epoch_rows(
     sw_mid_s: np.ndarray,
     fs_grid: float,
 ) -> list[dict]:
-    """Computes 90 s sliding-window respiratory regularity, HR, and SWA density per 30 s epoch."""
+    """Compute 90 s sliding-window respiratory steadiness, HR, and SWA density per 30 s epoch."""
     edr_uv = edr_d["edr_uv"]
     t_beats_rr, rr_good = edr_d["beat_t_s"], edr_d["beat_rr_ms"]
     n_epochs = int((on_s - off_s) // 30.0)
+    # Merge N3 and N4 into a single SWS code (3)
     hyp_m = np.where(hyp == 4, 3, hyp)
     nperseg_w, noverlap_w = int(round(32.0 * fs_grid)), int(round(16.0 * fs_grid))
 
@@ -648,6 +791,7 @@ def _collect_edr_epoch_rows(
         if stg not in AASM_STAGE_MAP:
             continue
 
+        # 90 s window centered on epoch ep: [ep-1, ep+2)
         t0_w, t1_w = off_s + (ep - 1) * 30.0, off_s + (ep + 2) * 30.0
         g0, g1 = int(round(t0_w * fs_grid)), int(round(t1_w * fs_grid))
         if (
@@ -668,11 +812,13 @@ def _collect_edr_epoch_rows(
             nperseg=nperseg_w,
             noverlap=noverlap_w,
         )
+        # Respiratory band (0.14–0.42 Hz = 8.4–25.2 breaths/min); regularity = 1 - normalized Shannon entropy
         rb = (f_p >= 0.14) & (f_p <= 0.42)
         pr = p_e[rb] / (np.sum(p_e[rb]) + 1e-12)
         resp_reg = float(1.0 + np.sum(pr * np.log(pr + 1e-12)) / np.log(len(pr)))
         resp_brpm = float(f_p[rb][int(np.argmax(p_e[rb]))] * 60.0)
         hr_bpm = float(np.mean(60000.0 / rr_good[bm]))
+        # Slow-wave rate per 1.5 min (90 s window), floored at 0.1 for safe log10
         swa_uv2 = max(int(np.sum((sw_mid_s >= t0_w) & (sw_mid_s < t1_w))) / 1.5, 0.1)
 
         rows.append(
@@ -699,7 +845,7 @@ def _build_edr_demo_bundle(
     sp_n2: pd.DataFrame,
     fs_grid: float,
 ) -> dict:
-    """Extracts the short demo window (C3 EEG + EDR + fast spindle spans) for Panel A."""
+    """Extract a short raw demo window (C3 EEG + EDR + fast spindle spans) for Panel A."""
     sig_c3, fs_eeg, _, _, _ = load_recording(f"{stem}.edf", "C3")
     eeg_bp = sosfiltfilt(
         butter(3, (0.5, 30.0), btype="bandpass", fs=fs_eeg, output="sos"), sig_c3
@@ -740,7 +886,7 @@ def _run_phase_surrogates(
     n_surrogates: int,
     rng: np.random.Generator,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Runs ±5-15 s time-jitter surrogates for fast-spindle respiratory phase locking."""
+    """Run ±5–15 s local time-jitter surrogates for fast-spindle respiratory phase locking."""
     surr_hists = np.zeros((n_surrogates, len(bin_edges) - 1), dtype=float)
     surr_z_arr = np.zeros(n_surrogates, dtype=float)
     j_lo, j_hi = int(round(5.0 * fs_grid)), int(round(15.0 * fs_grid))
@@ -748,6 +894,7 @@ def _run_phase_surrogates(
     for s_i in range(n_surrogates):
         sh_ph = []
         for u_ang, cn2, idx in surr_inputs:
+            # Randomly shift each spindle by ±[5, 15] s (destroys breath-phase alignment, keeps slow N2 rate)
             jit = rng.choice([-1, 1], size=len(idx)) * rng.integers(
                 j_lo, j_hi + 1, size=len(idx)
             )
@@ -758,6 +905,7 @@ def _run_phase_surrogates(
         cnt, _ = np.histogram(cat, bins=bin_edges)
         exp = len(cat) / (len(bin_edges) - 1)
         surr_hists[s_i] = 100.0 * (cnt - exp) / exp
+        # Rayleigh Z = N * PLV^2
         surr_z_arr[s_i] = float(len(cat) * (np.abs(np.mean(np.exp(1j * cat))) ** 2))
 
     return (
@@ -774,7 +922,20 @@ def compute_edr_spindle_and_swa(
     n_surrogates: int = 200,
     hypart_fs: float = 256.0,
 ) -> dict:
-    """Quantifies EDR respiratory spindle phase-locking and constant-bpm slow-wave coupling from CSVs."""
+    """Quantify EDR respiratory spindle phase-locking and constant-bpm slow-wave coupling.
+
+    Args:
+        demo_stem: Recording stem used for the 22 s raw demo bundle.
+        demo_window_s: ``(start_s, end_s)`` window for the raw demo bundle.
+        fs_grid: Uniform EDR grid sampling rate in Hz (default 8.0 Hz).
+        n_surrogates: Number of ±5–15 s jitter surrogates (default 200).
+        hypart_fs: Sampling rate (Hz) of the ``.hypart`` arrays (default 256.0 Hz).
+
+    Returns:
+        Dict with ``fast_phases``, ``slow_phases``, Rayleigh stats (``fast_stats``,
+        ``slow_stats``, ``bb8_stats``, ``bb9_stats``), 12-bin phase modulation
+        arrays, surrogate envelopes, ``epoch_df``, and ``demo`` bundle.
+    """
     windows = load_bed_wake_windows(BED_WAKE_CSV)
     rng = np.random.default_rng(42)
 
@@ -803,6 +964,8 @@ def compute_edr_spindle_and_swa(
         clean_n2 = ((hyp == 2) & (art_c3 == 0))[::step][: len(raw_phase)] & np.isfinite(
             edr_uv
         )
+        # CDF-uniformize respiratory phase over clean N2 so asymmetric breath shapes
+        # do not create artificial phase clustering under the null hypothesis
         unif_phase = np.full_like(raw_phase, np.nan)
         n_clean = int(np.sum(clean_n2))
         if n_clean > 10:
@@ -847,6 +1010,7 @@ def compute_edr_spindle_and_swa(
     bb9_fast = np.concatenate(fast_ph_by_subj["BB0009"])
     slow_all = np.concatenate(slow_ph_list)
 
+    # 12 equal 30-degree phase bins from -180 to +180 deg
     bin_edges = np.linspace(-np.pi, np.pi, 13)
     bin_centers_deg = np.degrees(0.5 * (bin_edges[:-1] + bin_edges[1:]))
 
@@ -859,6 +1023,7 @@ def compute_edr_spindle_and_swa(
         surr_inputs, bin_edges, fs_grid, n_surrogates, rng
     )
 
+    # Within-night z-scores and night-mean-centered log10 SWA for Panel D
     epoch_df = pd.DataFrame(ep_rows)
     epoch_df["zn_resp_reg"] = epoch_df.groupby("stem")["resp_reg"].transform(
         safe_zscore

@@ -1,3 +1,14 @@
+"""Core EDF/hypart I/O, NeuroKit2 ECG R-peak extraction, sleep-window parsing, and hypnogram plotting.
+
+Inputs:
+    Raw `.edf` polysomnography recordings in `Guildford/` (256 Hz EEG in uV, ECG in mV),
+    run-length encoded `.hypart` stage/artifact files in `Guildford/hypart/`,
+    and `Bed-Wake_times_25MAY2010_final.csv` for Lights-Off / Lights-On timestamps.
+Outputs:
+    In-memory NumPy signal arrays, integer hypnogram/artifact masks, R-peak sample indices,
+    sleep-window boundaries in seconds, and standardized Matplotlib hypnogram axes.
+"""
+
 from datetime import datetime
 from pathlib import Path
 import warnings
@@ -26,7 +37,9 @@ from initial_edf_parsing.core.signals import (
     rolling_nanmean,
 )
 
+# Sorted list of all raw EDF paths available in `Guildford/`
 edf_files = sorted(DATA_DIR.glob("*.edf"))
+# In-memory cache of parsed Lights-Off / Lights-On windows keyed by resolved CSV path
 _BED_WAKE_CACHE: dict[Path, dict[str, tuple[float, float]]] = {}
 
 
@@ -103,12 +116,13 @@ def load_hypart(file_path: Path | str) -> tuple[np.ndarray, np.ndarray, list[str
     with open(file_path, "r") as f:
         lines = f.readlines()
 
-    # 1. Decode Hypnogram
+    # 1. Decode Hypnogram: line 0 is "Hypno,stage0,dur0,stage1,dur1,..."
+    # Reshape pairs into (n_runs, 2) and expand each stage code by its sample duration
     raw_hyp = lines[0].strip().split(",")
     dur_col_hyp = np.array(raw_hyp[1:], dtype=np.int32).reshape(-1, 2)
     hypnogram = np.repeat(dur_col_hyp[:, 0], dur_col_hyp[:, 1]).astype(np.int8)
 
-    # 2. Decode Artifact channels
+    # 2. Decode Artifact channels: each remaining line is "<chan_label>,flag0,dur0,flag1,dur1,..."
     art_channels = []
     art_list = []
 
@@ -118,6 +132,7 @@ def load_hypart(file_path: Path | str) -> tuple[np.ndarray, np.ndarray, list[str
         enart = np.array(parts[1:], dtype=np.int32).reshape(-1, 2)
         art_list.append(np.repeat(enart[:, 0], enart[:, 1]).astype(np.int8))
 
+    # Stack 1D artifact arrays column-wise into shape (n_samples, n_art_channels)
     artefacts = np.column_stack(art_list)
     return hypnogram, artefacts, art_channels
 
@@ -255,6 +270,7 @@ def detect_ecg_rpeaks(
     # because nk.ecg_invert's rolling window scales super-linearly on full-night traces.
     win_len = int(60 * fs)
     if ecg_clean.size > 3 * win_len:
+        # Sample 1-min windows at 25%, 50%, and 75% of the recording
         centers = (ecg_clean.size // 4, ecg_clean.size // 2, (3 * ecg_clean.size) // 4)
         half = win_len // 2
         polarity_probe = np.concatenate(
@@ -265,6 +281,7 @@ def detect_ecg_rpeaks(
 
     _, is_inverted = nk.ecg_invert(polarity_probe, sampling_rate=fs)
     polarity = -1.0 if is_inverted else 1.0
+    # Orient R-peaks upward before calling NeuroKit2 peak detection
     ecg_oriented = ecg_clean * polarity
 
     _, info = nk.ecg_peaks(
@@ -274,6 +291,7 @@ def detect_ecg_rpeaks(
         correct_artifacts=correct_artifacts,
     )
     rpeaks_raw = np.asarray(info.get("ECG_R_Peaks", []), dtype=int)
+    # Ensure strictly ascending, deduplicated integer sample indices
     rpeaks = np.unique(rpeaks_raw).astype(int)
     return ecg_clean, rpeaks, polarity
 
@@ -395,6 +413,7 @@ def compute_epoch_ecg_stats(
 
 
 def _parse_bed_wake_dt(date_str: str, time_str: str) -> datetime:
+    """Parses semicolon-separated Guildford bed/wake date and time strings into a `datetime`."""
     text = f"{date_str.strip()} {time_str.strip()}"
     for fmt in ("%d-%b-%y %H:%M:%S", "%d-%b-%y %H:%M"):
         try:
@@ -405,7 +424,14 @@ def _parse_bed_wake_dt(date_str: str, time_str: str) -> datetime:
 
 
 def load_bed_wake_windows(csv_path: Path = BED_WAKE_CSV) -> dict[str, tuple[float, float]]:
-    """Parses Lights-Off and Lights-On offsets (seconds from recording start) per recording."""
+    """Parses Lights-Off and Lights-On offsets (seconds from EDF start) per recording, with caching.
+
+    Args:
+        csv_path: Path to `Bed-Wake_times_25MAY2010_final.csv` (semicolon-delimited).
+
+    Returns:
+        Dict mapping recording stem (e.g. `'BB0008_SP2'`) -> `(lights_off_sec, lights_on_sec)`.
+    """
     resolved = Path(csv_path).resolve()
     if resolved in _BED_WAKE_CACHE:
         return dict(_BED_WAKE_CACHE[resolved])
@@ -419,6 +445,7 @@ def load_bed_wake_windows(csv_path: Path = BED_WAKE_CSV) -> dict[str, tuple[floa
             continue
         subj = parts[0].strip()
         night = parts[1].strip()
+        # Columns: subject; night; edf_start_date; edf_start_time; lights_off_date; lights_off_time; lights_on_date; lights_on_time
         t_start = _parse_bed_wake_dt(parts[2], parts[3])
         t_off = _parse_bed_wake_dt(parts[4], parts[5])
         t_on = _parse_bed_wake_dt(parts[6], parts[7])
@@ -431,7 +458,7 @@ def load_bed_wake_windows(csv_path: Path = BED_WAKE_CSV) -> dict[str, tuple[floa
 
 
 def get_sleep_window_sec(stem_or_name: str, csv_path: Path = BED_WAKE_CSV) -> tuple[float, float]:
-    """Returns (lights_off_sec, lights_on_sec) relative to EDF start for one recording."""
+    """Returns `(lights_off_sec, lights_on_sec)` relative to EDF start for one recording."""
     stem = Path(stem_or_name).stem
     windows = load_bed_wake_windows(csv_path)
     if stem not in windows:
@@ -447,17 +474,27 @@ def plot_hypnogram_step(
     xlim: tuple[float, float] | None = None,
     mid_x: float | None = None,
 ) -> None:
-    """Plots a standardized inverted sleep-stage hypnogram (W=top .. N4=bottom)."""
+    """Plots a standardized inverted sleep-stage hypnogram (Wake=top down to N4=bottom).
+
+    Args:
+        ax: Matplotlib `Axes` to draw onto.
+        t_x: 1D time-axis array (hours or seconds) aligned with `hyp_codes`.
+        hyp_codes: 1D array of integer R&K stage codes (codes outside `STAGE_TO_HYP_Y` plot as gaps).
+        xlim: Optional `(xmin, xmax)` x-axis limits.
+        mid_x: Optional x-coordinate for a vertical dashed mid-sleep reference line.
+    """
     codes = np.asarray(hyp_codes)
     hyp_plot = np.full(len(codes), np.nan, dtype=float)
     for code, y_val in STAGE_TO_HYP_Y.items():
         hyp_plot[codes == code] = y_val
+    # `where='post'` holds each epoch's stage flat until the next epoch boundary
     ax.step(t_x, hyp_plot, where="post", color="#222222", linewidth=1.2, zorder=2)
     if mid_x is not None:
         ax.axvline(mid_x, color="#555555", linestyle="--", linewidth=1.1, alpha=0.8)
     ax.set_yticks(range(len(HYP_Y_LABELS)))
     ax.set_yticklabels(HYP_Y_LABELS, fontsize=8.5)
     ax.set_ylim(-0.4, 5.4)
+    # Invert y-axis so Wake (y=0) sits at the top and deep sleep N4 (y=5) sits at the bottom
     ax.invert_yaxis()
     if xlim is not None:
         ax.set_xlim(*xlim)

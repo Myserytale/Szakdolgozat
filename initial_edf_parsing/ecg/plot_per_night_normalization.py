@@ -1,9 +1,29 @@
-"""Per-Night Reference Unmasks the Cardiac Signature of Sleep Stages (34 Subjects, 230 Nights)."""
+"""Per-Night Reference Unmasks the Cardiac Signature of Sleep Stages (34 Subjects, 230 Nights).
+
+Compares raw pooled heart rate (bpm) against per-night N2-referenced delta-HR
+across the 5 AASM sleep stages (Wake, REM, N1, N2, SWS) over all 34 subjects
+(230 nights) in ``ECG_HYP_CSV``:
+  - Panel A: Raw mean HR per stage for each of the 34 subjects (colored by
+    resting N2 HR) + 34-subject mean, showing how large between-subject baseline
+    differences mask the sleep-stage curve (low ANOVA eta^2).
+  - Panel B: Same-night N2-referenced delta-HR (``delta_hr_from_n2_bpm``),
+    collapsing all 34 subjects onto a single tight U-shaped curve (Wake > REM >
+    N1 > N2 > SWS) with dramatically higher stage-explained variance (eta^2).
+
+Inputs:
+  - ``load_per_night_hypno_ecg()`` from ``ecg.py`` (both ``all_usable`` and
+    ``twave_qc`` T-wave double-count filtered sets).
+
+Outputs:
+  - ``REPORTS_DIR / "ecg_per_night_normalization_summary.csv"``
+  - ``OUT_FIG_DIR / "ecg_hypnogram_per_night_normalization.png"`` (160 dpi PNG).
+"""
 
 import sys
 
 import matplotlib
 
+# Use a non-interactive backend when saving to disk unless --show is passed
 if "--show" not in sys.argv:
     matplotlib.use("Agg")
 
@@ -27,7 +47,16 @@ OUT_CSV_PATH = REPORTS_DIR / "ecg_per_night_normalization_summary.csv"
 
 
 def compute_anova_eta2(df: pd.DataFrame, col: str) -> tuple[float, float]:
-    """Computes 5-stage one-way ANOVA eta-squared (SS_between / SS_total) and F-statistic."""
+    """Compute 5-stage one-way ANOVA eta-squared (SS_between / SS_total) and F-statistic.
+
+    Args:
+        df: Segment DataFrame containing ``stage_label`` and ``col``.
+        col: Numeric metric column name to test across the 5 AASM stages.
+
+    Returns:
+        ``(eta2, F_stat)`` where ``eta2`` is in ``[0, 1]`` (proportion of
+        variance explained by sleep stage), or ``(nan, nan)`` if < 2 stages exist.
+    """
     sub = df[["stage_label", col]].dropna()
     groups = [g[col].to_numpy(float) for _, g in sub.groupby("stage_label") if len(g) > 0]
     if len(groups) < 2:
@@ -37,13 +66,22 @@ def compute_anova_eta2(df: pd.DataFrame, col: str) -> tuple[float, float]:
     ss_total = float(np.sum((vals - grand) ** 2))
     if ss_total <= 0:
         return np.nan, np.nan
+    # Between-group sum of squares: sum_k n_k * (mean_k - grand_mean)^2
     ss_between = sum(len(g) * (float(np.mean(g)) - grand) ** 2 for g in groups)
     f_stat, _ = f_oneway(*groups)
     return float(ss_between / ss_total), float(f_stat)
 
 
 def compute_nrem_spearman(df: pd.DataFrame, col: str) -> tuple[float, float]:
-    """Computes Spearman rho and p-value against ordinal NREM depth (W=0, N1=1, N2=2, SWS=3)."""
+    """Compute Spearman rho and p-value against ordinal NREM depth (W=0, N1=1, N2=2, SWS=3).
+
+    Args:
+        df: Segment DataFrame containing ``nrem_depth`` (NaN for REM) and ``col``.
+        col: Numeric metric column name.
+
+    Returns:
+        ``(rho, p_value)`` from ``scipy.stats.spearmanr``, or ``(nan, nan)`` if < 3 rows.
+    """
     sub = df[["nrem_depth", col]].dropna()
     if len(sub) < 3:
         return np.nan, np.nan
@@ -52,10 +90,20 @@ def compute_nrem_spearman(df: pd.DataFrame, col: str) -> tuple[float, float]:
 
 
 def build_summary_table(datasets: dict[str, pd.DataFrame]) -> pd.DataFrame:
-    """Computes ANOVA eta2, Spearman rho, and 34-subject stage means across normalization modes."""
+    """Compute ANOVA eta2, NREM Spearman rho, and 34-subject stage means across normalizations.
+
+    Args:
+        datasets: Mapping from dataset label (e.g., ``"all_usable"``,
+            ``"twave_qc"``) to segment DataFrames produced by
+            ``load_per_night_hypno_ecg()``.
+
+    Returns:
+        Summary DataFrame with one row per ``(dataset, metric)`` pair.
+    """
     rows: list[dict] = []
     for ds_name, df in datasets.items():
         for metric in NORM_METRICS:
+            # Compare global (raw), per-subject, per-night, and duration-weighted per-night z-scores
             eta_raw, f_raw = compute_anova_eta2(df, f"z_global_{metric}")
             eta_subj, f_subj = compute_anova_eta2(df, f"z_subj_{metric}")
             eta_night, f_night = compute_anova_eta2(df, f"z_night_{metric}")
@@ -65,6 +113,7 @@ def build_summary_table(datasets: dict[str, pd.DataFrame]) -> pd.DataFrame:
             rho_subj, p_subj = compute_nrem_spearman(df, f"z_subj_{metric}")
             rho_night, p_night = compute_nrem_spearman(df, f"z_night_{metric}")
 
+            # Average within-subject first, then across subjects, so all 34 subjects weight equally
             subj_stage = (
                 df.groupby(["subject", "stage_label"])[f"z_night_{metric}"]
                 .mean()
@@ -99,7 +148,15 @@ def build_summary_table(datasets: dict[str, pd.DataFrame]) -> pd.DataFrame:
 
 
 def compute_subject_color_map(df_qc: pd.DataFrame) -> tuple[dict[str, tuple], Normalize, pd.Series]:
-    """Maps each of the 34 subjects to coolwarm by resting N2 HR."""
+    """Map each of the 34 subjects to a ``coolwarm`` RGBA color by resting N2 HR.
+
+    Args:
+        df_qc: T-wave QC-filtered segment DataFrame with ``subject`` and
+            ``night_n2_hr_bpm`` columns.
+
+    Returns:
+        ``(colors_dict, norm, subj_n2_series)`` for plotting and colorbar rendering.
+    """
     subj_n2 = df_qc.groupby("subject")["night_n2_hr_bpm"].mean().sort_values()
     norm = Normalize(vmin=float(subj_n2.min()), vmax=float(subj_n2.max()))
     colors = {subj: coolwarm(norm(float(val))) for subj, val in subj_n2.items()}
@@ -113,8 +170,17 @@ def plot_panel_a(
     norm: Normalize,
     eta_raw_qc: float,
 ) -> None:
-    """Panel A: Raw HR per stage for all 34 subjects."""
+    """Plot Panel A: raw mean HR (bpm) per stage for all 34 subjects.
+
+    Args:
+        ax: Target Matplotlib Axes.
+        df_qc: T-wave QC-filtered segment DataFrame.
+        subj_colors: Subject -> RGBA color mapping from ``compute_subject_color_map``.
+        norm: Matplotlib ``Normalize`` instance for the resting N2 HR colorbar.
+        eta_raw_qc: One-way ANOVA eta^2 on raw HR across the 5 stages.
+    """
     x = np.arange(len(AASM_STAGE_ORDER), dtype=float)
+    # Pivot to (34 subjects x 5 AASM stages)
     subj_raw = (
         df_qc.groupby(["subject", "stage_label"])["mean_hr_bpm"]
         .mean()
@@ -136,6 +202,7 @@ def plot_panel_a(
         label=f"34-Subject Mean (η² = {100 * eta_raw_qc:.1f}%)",
     )
 
+    # Embedded horizontal colorbar showing each subject's resting N2 HR
     cax = ax.inset_axes([0.52, 0.87, 0.44, 0.045])
     sm = ScalarMappable(norm=norm, cmap=coolwarm)
     cbar = plt.colorbar(sm, cax=cax, orientation="horizontal")
@@ -159,7 +226,14 @@ def plot_panel_b(
     subj_colors: dict[str, tuple],
     eta_night_qc: float,
 ) -> None:
-    """Panel B: ΔHR relative to same-night N2 collapses 34 subjects onto one curve."""
+    """Plot Panel B: delta-HR relative to same-night N2 across all 34 subjects.
+
+    Args:
+        ax: Target Matplotlib Axes.
+        df_qc: T-wave QC-filtered segment DataFrame.
+        subj_colors: Subject -> RGBA color mapping from ``compute_subject_color_map``.
+        eta_night_qc: One-way ANOVA eta^2 on per-night normalized HR across the 5 stages.
+    """
     x = np.arange(len(AASM_STAGE_ORDER), dtype=float)
     subj_delta = (
         df_qc.groupby(["subject", "stage_label"])["delta_hr_from_n2_bpm"]
@@ -170,6 +244,7 @@ def plot_panel_b(
     for subj, row in subj_delta.iterrows():
         ax.plot(x, row.to_numpy(float), color=subj_colors[subj], lw=1.25, alpha=0.50)
 
+    # 34-subject mean and 95% confidence interval (1.96 * SEM) per stage
     means = subj_delta.mean(axis=0).to_numpy(float)
     counts = subj_delta.notna().sum(axis=0).to_numpy(float)
     ci95 = 1.96 * subj_delta.std(axis=0, ddof=1).to_numpy(float) / np.sqrt(counts)
@@ -188,6 +263,7 @@ def plot_panel_b(
         label=f"34-Subject Mean ± 95% CI (η² = {100 * eta_night_qc:.1f}%)",
     )
 
+    # Place numeric +delta bpm labels above or below each errorbar cap to avoid overlaps
     label_offsets = (+1.7, +1.5, +1.5, -2.3, +1.5)
     for xi, mv, ci, dy in zip(x, means, ci95, label_offsets):
         va = "bottom" if dy > 0 else "top"
@@ -215,6 +291,7 @@ def plot_panel_b(
 
 
 def main() -> None:
+    """Load all-usable and T-wave QC datasets, save summary CSV, and render 2-panel figure."""
     df_all = load_per_night_hypno_ecg(filter_twave_double_count=False)
     df_qc = load_per_night_hypno_ecg(filter_twave_double_count=True)
 

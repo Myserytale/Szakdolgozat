@@ -1,4 +1,25 @@
-"""Interactive viewer for spindle–slow-wave coupling across full EDF recordings."""
+"""
+Interactive Spindle–Slow-Wave Coupling Viewer
+=============================================
+Event-by-event Matplotlib browser for inspecting how YASA sleep spindles
+(11–16 Hz) nest onto YASA slow waves (0.3–1.5 Hz) across full EDF recordings.
+
+Inputs:
+    - EDF recordings in `DATA_DIR` (256 Hz EEG in µV, hypnogram, artifact flags).
+    - Automatically flips EEG polarity if `_is_edf_inverted` is True so that
+      negative slow-wave Down-states point downward and positive Up-states upward.
+
+Layout (3x2 grid):
+    - Left column (5 s window centered on spindle peak, t = 0):
+        1. Raw EEG (µV, mean-subtracted) with slow-wave & spindle shading.
+        2. Slow-wave bandpass trace (0.3–1.5 Hz, µV) with Down/Up peak markers.
+        3. Sigma bandpass trace (11–16 Hz, µV) + Hilbert amplitude envelope.
+    - Right column:
+        1. 1-cycle slow-wave phase diagram (-180° to +180°) showing where this
+           spindle peaked relative to the night's coupled-spindle distribution.
+        2. Horizontal ndPAC coupling-strength bar (None / Moderate / Strong tiers).
+        3. Summary metrics card (stage, EDF time, freq, dur, SW phase, ndPAC, art).
+"""
 
 from __future__ import annotations
 
@@ -7,6 +28,7 @@ from pathlib import Path
 import sys
 import warnings
 
+# Use headless Agg backend only when exporting a static preview image via --save-preview.
 if "--save-preview" in sys.argv:
     import matplotlib
 
@@ -43,14 +65,15 @@ from initial_edf_parsing.coupling.ndpac import (
 )
 from initial_edf_parsing.psd.export_slow_waves_csv import detect_yasa_slow_waves
 
-WIN_HALF_SEC = 2.5
-BROAD_MODES = ((4, 30), (1, 30))
+WIN_HALF_SEC = 2.5  # Half-width of display window around spindle peak (5.0 s total)
+BROAD_MODES = ((4, 30), (1, 30))  # YASA broadband normalization bands in Hz
 BROAD_LABELS = {(4, 30): "YASA: 4–30 Hz", (1, 30): "YASA: 1–30 Hz"}
 SORT_MODES = ("time", "strongest", "weakest")
 SORT_LABELS = {"time": "Time", "strongest": "Strongest", "weakest": "Weakest"}
 
 
 def _format_hms(sec: float) -> str:
+    """Format elapsed seconds into `HH:MM:SS`."""
     total = max(0, int(round(sec)))
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
@@ -63,7 +86,20 @@ def load_night_data(
     stages: tuple[int, ...],
     cache: dict[tuple[str, str], dict],
 ) -> dict:
-    """Loads full recording, detects SWs & YASA spindles, and caches traces."""
+    """Load full recording, detect SWs & YASA spindles (both broad bands), and cache traces.
+
+    Parameters
+    ----------
+    edf_name : str
+        EDF filename (e.g., `"BB0008_SP2.edf"`).
+    channel : str
+        EEG channel name (e.g., `"C3"`).
+    stages : tuple[int, ...]
+        NREM sleep stage codes to analyze (e.g., `(2, 3, 4)`).
+    cache : dict[tuple[str, str], dict]
+        In-memory cache keyed by `(recording_stem, channel)` to avoid re-detecting
+        when switching back to a previously viewed night.
+    """
     stem = Path(edf_name).stem
     key = (stem, channel)
     if key in cache:
@@ -71,6 +107,8 @@ def load_night_data(
 
     signal, fs, hyp, art, art_idx = load_recording(edf_name, channel)
     signal = np.asarray(signal, dtype=np.float64)
+    # Invert polarity if this EDF channel has inverted electrode polarity so SW
+    # Up-states (+0° cosine peak) and Down-states (±180° trough) have canonical sign.
     if _is_edf_inverted(DATA_DIR / edf_name, channel):
         signal = -signal
 
@@ -83,6 +121,8 @@ def load_night_data(
         df_sw["ndPAC"] = pd.to_numeric(df_sw["ndPAC"], errors="coerce").fillna(0.0)
         df_sw = df_sw.reset_index(drop=True)
 
+    # Precompute slow-wave (0.3-1.5 Hz) trace & instantaneous phase, plus 11-16 Hz
+    # sigma trace & Hilbert envelope for instant window slicing during browsing.
     sw_trace = _bandpass(signal, fs, (0.3, 1.5))
     sw_phase = np.angle(hilbert(sw_trace))
     sp_trace = _bandpass(signal, fs, SPINDLE_BAND)
@@ -114,6 +154,7 @@ def load_night_data(
 
 
 def _sorted_indices(df_sp: pd.DataFrame, sort_mode: str) -> np.ndarray:
+    """Return row indices of `df_sp` ordered by `"time"`, `"strongest"`, or `"weakest"`."""
     if df_sp.empty:
         return np.empty(0, dtype=int)
     if sort_mode == "strongest":
@@ -127,6 +168,7 @@ def _sorted_indices(df_sp: pd.DataFrame, sort_mode: str) -> np.ndarray:
 
 
 def main() -> None:
+    """Launch the interactive spindle–slow-wave coupling viewer (or save preview PNG)."""
     parser = argparse.ArgumentParser(description="Browse spindle–slow-wave coupling chronologically.")
     parser.add_argument("--recording", default=None, help="EDF stem or filename (default: first EDF).")
     parser.add_argument("--channel", default="C3", help="EEG channel (default: C3).")
@@ -191,6 +233,7 @@ def main() -> None:
     }
 
     def render() -> None:
+        """Redraw all 6 panels for the currently selected spindle, broad band, and night."""
         nonlocal ev_pos
         data = load_night_data(edf_names[rec_idx], args.channel, stages, cache)
         fb = BROAD_MODES[broad_idx]
@@ -208,6 +251,7 @@ def main() -> None:
             fig.canvas.draw_idle()
             return
 
+        # Wrap event cursor modulo total spindle count and extract spindle metadata.
         ev_pos %= len(order)
         sp_idx = int(order[ev_pos])
         row = df_sp.iloc[sp_idx]
@@ -221,6 +265,7 @@ def main() -> None:
         has_sw = c_sw_idx >= 0
         ndpac = float(row["ndPAC"])
 
+        # Slice 5 s window [t_peak - 2.5 s, t_peak + 2.5 s] and center raw EEG around 0 µV.
         c = int(round(t_peak * fs))
         s = max(0, c - half)
         e = min(len(data["signal"]), c + half + 1)
@@ -343,6 +388,8 @@ def main() -> None:
         ax_raw.legend(handles=legend_items, loc="upper left", fontsize=7.4, frameon=True, framealpha=0.9, ncol=2)
 
         # 5) Right Top: Plain 1-cycle slow-wave phase diagram
+        # Draw cos(theta) so 0° = Up-state peak (+1) and ±180° = Down-state trough (-1),
+        # overlaid with an 18-bin background histogram of all coupled spindles in the night.
         theta_deg = np.linspace(-180.0, 180.0, 361)
         wave_y = np.cos(np.deg2rad(theta_deg))
         coupled_mask = df_sp["coupled_sw_idx"].to_numpy(int) >= 0
@@ -453,11 +500,13 @@ def main() -> None:
         fig.canvas.draw_idle()
 
     def step_event(delta: int) -> None:
+        """Move `delta` spindles forward or backward in the current sort order."""
         nonlocal ev_pos
         ev_pos += delta
         render()
 
     def step_to_coupled(direction: int) -> None:
+        """Jump to the next (`+1`) or previous (`-1`) spindle that overlaps a slow wave."""
         nonlocal ev_pos
         data = load_night_data(edf_names[rec_idx], args.channel, stages, cache)
         df_sp = data["spindles_by_broad"][BROAD_MODES[broad_idx]]
@@ -476,12 +525,14 @@ def main() -> None:
                 return
 
     def step_night(delta: int) -> None:
+        """Switch to the next (`+1`) or previous (`-1`) EDF recording (resets event index)."""
         nonlocal rec_idx, ev_pos
         rec_idx = (rec_idx + delta) % len(edf_names)
         ev_pos = 0
         render()
 
     def cycle_sort() -> None:
+        """Cycle spindle ordering: Time -> Strongest (ndPAC) -> Weakest."""
         nonlocal sort_idx, ev_pos
         sort_idx = (sort_idx + 1) % len(SORT_MODES)
         ev_pos = 0
@@ -489,6 +540,7 @@ def main() -> None:
         render()
 
     def toggle_broad() -> None:
+        """Toggle YASA broadband normalization range between 4–30 Hz and 1–30 Hz."""
         nonlocal broad_idx, ev_pos
         broad_idx = (broad_idx + 1) % len(BROAD_MODES)
         ev_pos = 0
@@ -504,6 +556,7 @@ def main() -> None:
     buttons["next_night"].on_clicked(lambda _e: step_night(1))
 
     def on_key(event) -> None:
+        """Handle keyboard shortcuts for stepping, jumping to coupled events, sorting, and nights."""
         if event.key == "left":
             step_event(-1)
         elif event.key == "right":

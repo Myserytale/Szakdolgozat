@@ -1,3 +1,12 @@
+"""NREM Stage-Wise Welch PSD & Representative Raw EEG Trace Comparison (N2 vs. N3 vs. N4).
+
+Inputs:
+    `BB0008_SP2.edf` (256 Hz C3 EEG in uV) + `.hypart` stage/artifact masks + YASA spindle CSV.
+Outputs:
+    - `outputs/figures/psd/psd_stage_comparison.png` (log 0.5–25 Hz & linear 8–20 Hz sigma PSD)
+    - `outputs/figures/psd/traces_stage_comparison.png` (10 s raw EEG epochs on +/-100 uV scale)
+"""
+
 from dataclasses import dataclass
 import sys
 import matplotlib
@@ -17,6 +26,14 @@ from initial_edf_parsing.spindles.spindles import load_yasa_spindles_csv
 
 @dataclass
 class CleanEpoch:
+    """One artifact-free 10 s N2 EEG epoch.
+
+    Attributes:
+        start_sample: Inclusive start sample index in the 256 Hz recording.
+        end_sample: Exclusive end sample index in the 256 Hz recording.
+        segment: 1D `float64` EEG voltage array in uV of shape `(epoch_len,)`.
+    """
+
     start_sample: int
     end_sample: int
     segment: np.ndarray
@@ -24,17 +41,26 @@ class CleanEpoch:
 
 @dataclass
 class SpindleSpan:
+    """Relative time bounds and frequency of an interior YASA spindle inside a 10 s epoch.
+
+    Attributes:
+        rel_start_s: Spindle onset in seconds relative to epoch start.
+        rel_end_s: Spindle offset in seconds relative to epoch start.
+        freq_hz: Instantaneous spindle frequency in Hz.
+    """
+
     rel_start_s: float
     rel_end_s: float
     freq_hz: float
 
 
 def main() -> None:
-    # 1. Load data and annotations (only C3 is read)
+    """Computes clean 10 s epoch Welch PSDs across N2/N3/N4 and saves PSD + raw trace figures."""
+    # 1. Load data and annotations (only C3 is read, 256 Hz in uV)
     edf_name = "BB0008_SP2.edf"
     c3_signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, "C3")
 
-    # 2. Settings
+    # 2. Settings: 10 s non-overlapping epochs; 4 s Hann Welch windows (50% overlap -> 0.25 Hz bin spacing)
     epoch_sec = 10
     epoch_len = fs * epoch_sec
     nperseg = fs * 4  # 4-second Welch window gives 0.25 Hz resolution

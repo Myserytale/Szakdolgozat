@@ -21,7 +21,17 @@ from initial_edf_parsing.core.reading_working import contiguous_runs
 def make_binary_signal(
     spindles: list[dict], n_samples: int, fs: int, fs_down: int = 4
 ) -> np.ndarray:
-    """Builds the 1/0 spindle signal at the downsampled rate `fs_down`."""
+    """Builds the 1/0 binary spindle square wave at the downsampled rate `fs_down` (default 4 Hz).
+
+    Args:
+        spindles: List of spindle dicts with `'start'` and `'end'` sample indices at rate `fs`.
+        n_samples: Total recording length in samples at original rate `fs`.
+        fs: Original EEG sampling rate in Hz (e.g. 256).
+        fs_down: Target downsampled rate in Hz (default 4 Hz -> factor 64).
+
+    Returns:
+        1D `float32` array of shape `(n_samples // (fs // fs_down),)` with 1.0 during spindles, 0.0 elsewhere.
+    """
     factor = fs // fs_down
     binary = np.zeros(n_samples // factor, dtype=np.float32)
     for sp in spindles:
@@ -30,17 +40,26 @@ def make_binary_signal(
 
 
 def shuffle_train(binary: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Surrogate: randomly reorders spindle durations and the gaps between them.
+    """Surrogate generator: randomly reorders spindle durations and inter-spindle gaps.
 
-    Keeps the number of spindles, their durations and the gap lengths,
-    but destroys their order in time.
+    Preserves the exact number of spindles, the multiset of spindle durations, and the
+    multiset of gap lengths, while destroying any slow/infraslow temporal clustering.
+
+    Args:
+        binary: 1D binary array (0.0 or 1.0) for one contiguous clean N2 segment at `fs_down`.
+        rng: NumPy random generator for reproducible permutations.
+
+    Returns:
+        1D `float32` surrogate array of the same length as `binary`.
     """
+    # Pad with 0 on both sides so diff == +1 marks spindle onsets and diff == -1 marks offsets
     transitions = np.diff(np.concatenate(([0], binary, [0])))
     spindle_starts = np.where(transitions == 1)[0]
     spindle_ends = np.where(transitions == -1)[0]
     if len(spindle_starts) <= 1:
         return binary.copy()
 
+    # Independently permute spindle lengths and the silent gaps between consecutive spindles
     spindle_durations = rng.permutation(spindle_ends - spindle_starts)
     gap_durations = rng.permutation(spindle_starts[1:] - spindle_ends[:-1])
 
@@ -62,7 +81,7 @@ def compute_eip(
     n_shuffles: int = 30,
     seed: int = 0,
 ) -> dict:
-    """Computes the PSD of the real and shuffled spindle signals and the EIP.
+    """Computes the Welch PSD of real and shuffled binary spindle trains and their Excess Infra Power (EIP).
 
     Parameters
     ----------
@@ -72,18 +91,28 @@ def compute_eip(
         Boolean array (length = signal length), True where data may be used
         (e.g. clean NREM2).
     fs : int
-        Original sampling rate.
+        Original sampling rate in Hz.
+    fs_down : int
+        Downsampled rate in Hz for the binary spindle train (default 4 Hz).
+    window_sec : int
+        Minimum clean segment length and Welch window duration in seconds (default 256 s).
+    n_shuffles : int
+        Number of surrogate permutations averaged per segment (default 30).
+    seed : int
+        RNG seed for reproducible surrogate spectra.
 
     Returns
     -------
-    dict with keys 'f', 'psd_orig', 'psd_perm', 'eip', 'segments'
-    (segments = list of binary signal pieces that were analysed).
+    dict with keys `'f'` (Hz), `'psd_orig'`, `'psd_perm'`, `'eip'`, and `'segments'`
+    (list of 1D binary segment arrays that were analysed).
     """
     rng = np.random.default_rng(seed)  # fixed seed -> same figure every run
 
+    # Build 4 Hz binary square wave and downsample the clean-N2 mask to match
     binary = make_binary_signal(spindles, len(clean_mask), fs, fs_down)
     mask_down = clean_mask[:: fs // fs_down][: len(binary)]
 
+    # 256 s Hann window at 4 Hz = 1024 samples -> 1/256 ≈ 0.0039 Hz frequency resolution
     nperseg = window_sec * fs_down
     noverlap = int(nperseg * 0.75)
 
@@ -99,6 +128,7 @@ def compute_eip(
 
     orig_psds, perm_psds, segments = [], [], []
     freqs = None
+    # Process each contiguous clean N2 block >= 256 s that contains at least one spindle
     for span in contiguous_runs(mask_down, min_len=nperseg):
         seg = binary[span.start : span.end]
         if seg.sum() == 0:  # no spindles -> nothing to analyse
@@ -118,6 +148,7 @@ def compute_eip(
             f"No clean segment of at least {window_sec} s contains spindles."
         )
 
+    # Average spectra across all valid clean N2 segments and compute relative excess power
     psd_orig = np.mean(orig_psds, axis=0)
     psd_perm = np.mean(perm_psds, axis=0)
     return {
@@ -135,4 +166,5 @@ def integrated_eip(f: np.ndarray, eip: np.ndarray, f_max: float = 0.035) -> floa
     The f = 0 bin is skipped: Welch removes the mean, so the DC power is ~0 in both spectra.
     """
     band = (f > 0) & (f <= f_max)
+    # Clip negative EIP to 0 and integrate against frequency in mHz (f * 1000)
     return float(np.trapezoid(np.maximum(0, eip[band]), f[band] * 1000))

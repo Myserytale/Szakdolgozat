@@ -99,15 +99,32 @@ def filter_ecg_diagnostic(
     highcut_hz: float = 40.0,
     notch_hz: float = 50.0,
 ) -> np.ndarray:
-    """Zero-phase diagnostic ECG bandpass (0.05-40 Hz) + mains notch (50 Hz)."""
+    """Apply zero-phase diagnostic ECG bandpass (0.05–40 Hz) and mains notch (50 Hz).
+
+    Preserves true ST-segment levels and Q/R/S/T/U wave morphology without
+    boxcar blurring.
+
+    Args:
+        ecg_raw: 1D raw ECG signal in mV.
+        fs: Sampling rate in Hz.
+        lowcut_hz: 2nd-order Butterworth high-pass cutoff (Hz, default 0.05 Hz).
+        highcut_hz: 4th-order Butterworth low-pass cutoff (Hz, default 40.0 Hz).
+        notch_hz: 50 Hz mains powerline IIR notch frequency (Hz; skipped if >= Nyquist).
+
+    Returns:
+        1D float64 filtered ECG array in mV.
+    """
     x = np.asarray(ecg_raw, dtype=np.float64)
     if x.size < 32:
         return x.copy()
     nyq = 0.5 * float(fs)
+    # 0.05 Hz high-pass removes baseline wander without distorting ST-segment elevation
     b_hp, a_hp = butter(2, lowcut_hz / nyq, btype="high")
+    # 40 Hz low-pass removes high-frequency EMG/muscle noise while keeping sharp QRS peaks
     b_lp, a_lp = butter(4, min(highcut_hz, nyq * 0.95) / nyq, btype="low")
     x = filtfilt(b_hp, a_hp, x)
     x = filtfilt(b_lp, a_lp, x)
+    # 50 Hz narrow notch (quality factor Q=30) removes European mains hum
     if 0.0 < notch_hz < nyq * 0.98:
         b_n, a_n = iirnotch(notch_hz, 30.0, float(fs))
         x = filtfilt(b_n, a_n, x)
@@ -119,18 +136,34 @@ def detect_physiological_polarity(
     ecg_diag: np.ndarray,
     fs: int,
 ) -> float:
-    """Chooses +1.0 or -1.0 lead polarity using upright P/T and Q-vs-S morphology."""
+    """Choose +1.0 or -1.0 lead polarity from multi-window median beat morphology.
+
+    Evaluates both signs across seven 60 s windows spanning the night, scoring
+    upright P-wave, upright early T-wave, and Q-vs-S depth asymmetry so that
+    equiphasic RS leads are not accidentally inverted.
+
+    Args:
+        ecg_detect: NeuroKit2-cleaned 1D ECG array (for R-peak detection).
+        ecg_diag: Diagnostic 0.05–40 Hz filtered 1D ECG array (for morphology).
+        fs: Sampling rate in Hz.
+
+    Returns:
+        ``+1.0`` or ``-1.0`` multiplier to orient R/P/T waves upright.
+    """
     n = len(ecg_detect)
     if n < 10 * fs:
         return 1.0
 
+    # Sample seven 60 s windows across 12%..88% of the recording
     win = int(60 * fs)
     fracs = (0.12, 0.25, 0.38, 0.50, 0.62, 0.75, 0.88)
     pre = int(round(0.25 * fs))
     post = int(round(0.55 * fs))
     rad = int(round(0.015 * fs))
+    # Beat-aligned time axis in ms relative to R-peak (0 ms)
     t_ms = (np.arange(-pre, post, dtype=np.float64) / float(fs)) * 1000.0
 
+    # Physiological time windows around R=0 ms for baseline, P, Q, S, and early T
     base_mask = (t_ms >= -240.0) & (t_ms <= -195.0)
     p_mask = (t_ms >= -205.0) & (t_ms <= -75.0)
     q_mask = (t_ms >= -45.0) & (t_ms <= -8.0)
@@ -155,6 +188,7 @@ def detect_physiological_polarity(
             for r in rp:
                 if r - pre < rad or r + post >= len(seg_dia) - rad:
                     continue
+                # Snap R-peak to exact local maximum within ±15 ms on diagnostic trace
                 r_ref = int(r - rad + np.argmax(seg_dia[r - rad : r + rad + 1]))
                 if r_ref - pre >= 0 and r_ref + post < len(seg_dia):
                     beats.append(seg_dia[r_ref - pre : r_ref + post])
@@ -163,6 +197,7 @@ def detect_physiological_polarity(
             continue
 
         arr = np.asarray(beats, dtype=np.float64)
+        # Trim extreme 15% R-amplitude outliers (ectopic/noisy beats) before taking median beat
         r_vals = arr[:, pre]
         lo, hi = np.percentile(r_vals, [15, 85])
         keep = (r_vals >= lo) & (r_vals <= hi)
@@ -176,6 +211,7 @@ def detect_physiological_polarity(
         s_depth = max(0.0, base - float(np.min(med[s_mask])))
         t1_mean = float(np.mean(med[t1_mask] - base))
 
+        # Upright P + upright early T (1.5x weight) + deeper S than Q
         scores[sign] = (
             (p_ext / r_amp)
             + 1.5 * (t1_mean / r_amp)
@@ -234,6 +270,8 @@ def _map_dwt_points_to_beats(
 
 @dataclass(frozen=True)
 class _QRSBounds:
+    """Slope-bounded QRS complex fiducials (sample indices) and durations (ms)."""
+
     q_idx: int
     q_dur_ms: float
     qrs_on: int
@@ -244,6 +282,8 @@ class _QRSBounds:
 
 @dataclass(frozen=True)
 class _PWaveResult:
+    """Validated P-wave boundaries (sample indices) and P/PR durations (ms)."""
+
     p_on: int
     p_pk: int
     p_off: int
@@ -254,6 +294,8 @@ class _PWaveResult:
 
 @dataclass(frozen=True)
 class _TWaveResult:
+    """Validated T-wave onset, peak, and offset sample indices."""
+
     t_on: int
     t_pk: int
     t_off: int
@@ -261,7 +303,14 @@ class _TWaveResult:
 
 @dataclass(frozen=True)
 class ExportSummary:
-    """Result summary for one exported ECG morphology CSV."""
+    """Result summary for one exported ECG morphology CSV.
+
+    Attributes:
+        edf_name: Source EDF filename.
+        out_csv: Path to the written beat-level morphology CSV.
+        n_beats: Number of exported beats (rows).
+        polarity: Selected lead polarity multiplier (``+1.0`` or ``-1.0``).
+    """
 
     edf_name: str
     out_csv: Path
@@ -276,7 +325,18 @@ def _find_qrs_bounds(
     p_off_nk_val: float,
     fs_f: float,
 ) -> _QRSBounds | None:
-    """Locate slope-bounded Q-wave, QRS onset, S-peak, and J-point around R-peak `r`."""
+    """Locate slope-bounded Q-wave, QRS onset, S-peak, and J-point around R-peak ``r``.
+
+    Args:
+        sig_dia: Polarity-aligned diagnostic ECG (mV).
+        dy: First derivative ``np.gradient(sig_dia)`` (mV/sample).
+        r: Refined R-peak sample index.
+        p_off_nk_val: NeuroKit2 DWT P-offset sample index (or NaN) used to bound Q onset.
+        fs_f: Sampling rate in Hz.
+
+    Returns:
+        ``_QRSBounds`` if a valid 40–180 ms QRS complex is found, else ``None``.
+    """
     ms_to_samp = lambda ms: int(round(ms * fs_f / 1000.0))
     n_samples = len(sig_dia)
     s_8ms = ms_to_samp(8.0)
@@ -288,6 +348,7 @@ def _find_qrs_bounds(
     s_85ms = ms_to_samp(85.0)
     s_95ms = ms_to_samp(95.0)
 
+    # Walk backward from peak R upstroke slope until slope drops to <= 8% of max upstroke
     u_lo = max(0, r - s_35ms)
     up_slice = dy[u_lo : r + 1]
     max_up = float(np.max(up_slice)) if up_slice.size else 0.0
@@ -300,6 +361,7 @@ def _find_qrs_bounds(
     while r_foot > back_lim and dy[r_foot] > 0.08 * max_up:
         r_foot -= 1
 
+    # Estimate local pre-QRS isoelectric baseline (-85 to -50 ms) and check R-wave height >= 15 uV
     pre_lo = max(0, r - s_85ms)
     pre_hi = max(pre_lo + 1, r - s_50ms)
     pre_base = float(np.median(sig_dia[pre_lo:pre_hi]))
@@ -307,6 +369,7 @@ def _find_qrs_bounds(
     if r_height < 0.015:
         return None
 
+    # Optional Q-wave trough check in [-55 ms, r_foot] requiring depth >= max(5 uV, 2.5% of R)
     q_lo = max(1, r - s_55ms)
     q_hi = min(r - s_8ms, r_foot + 3)
     q_idx = -1
@@ -330,6 +393,7 @@ def _find_qrs_bounds(
             )
             q_back_lim = max(0, max(r - s_65ms, p_off_bound))
             q_on = local_min - 1
+            # Walk backward to Q onset (10% of max Q downstroke) and forward to baseline crossing
             while q_on > q_back_lim and dy[q_on] <= 0.0:
                 q_on -= 1
             if q_on < local_min - 1:
@@ -350,6 +414,7 @@ def _find_qrs_bounds(
                 qrs_on = q_on
                 q_dur_val = q_dur
 
+    # S-peak: minimum in [+8, +65] ms after R; J-point: walk forward until S-upstroke <= 10% max
     s_lo = r + s_8ms
     s_hi = min(n_samples - 2, r + s_65ms)
     if s_hi <= s_lo:
@@ -390,7 +455,11 @@ def _find_p_wave(
     qrs_on: int,
     fs_f: float,
 ) -> _PWaveResult | None:
-    """Validate NeuroKit2 DWT P-wave boundaries and refine P peak on smoothed ECG."""
+    """Validate NeuroKit2 DWT P-wave boundaries and refine P peak on 15 Hz smoothed ECG.
+
+    Enforces strict ordering ``p_on < p_pk < p_off <= qrs_on`` and physiological
+    duration limits (P: 30–180 ms, PR interval: 65–320 ms, PR segment: 0–180 ms).
+    """
     if not (np.isfinite(p_on_nk_val) and np.isfinite(p_pk_nk_val) and np.isfinite(p_off_nk_val)):
         return None
     p_on_i = int(round(p_on_nk_val))
@@ -401,8 +470,10 @@ def _find_p_wave(
 
     if p_on_i < 0 or p_off_i >= n_samples:
         return None
+    # Clamp slight DWT P-offset overshoot into QRS onset (<= 15 ms)
     if qrs_on < p_off_i <= qrs_on + s_15ms:
         p_off_i = qrs_on
+    # Re-center P peak to local maximum within ±15 ms on the 15 Hz smoothed signal
     pl = max(p_on_i, p_pk_i - s_15ms)
     ph = min(p_off_i, p_pk_i + s_15ms)
     if ph > pl:
@@ -533,7 +604,20 @@ def _find_tp_and_u(
     T_mV: np.ndarray,
     fs_f: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Extract TP segment and post-T U-wave amplitudes/durations across consecutive beats."""
+    """Extract TP segment and post-T U-wave amplitudes/durations across consecutive beats.
+
+    Args:
+        sig_dia: Polarity-aligned diagnostic ECG (mV).
+        sig_sm: 15 Hz low-passed diagnostic ECG (mV) for smooth U-wave peak detection.
+        rpeaks: 1D int64 array of R-peak sample indices.
+        valid_t_off: 1D int64 array of T-offset indices (``-1`` if invalid).
+        valid_p_on: 1D int64 array of P-onset indices (``-1`` if invalid).
+        T_mV: 1D float64 array of T-wave amplitudes (mV) used for U prominence scaling.
+        fs_f: Sampling rate in Hz.
+
+    Returns:
+        ``(TP_mV, TP_dur_ms, U_mV, U_dur_ms)`` arrays of length ``len(rpeaks)``.
+    """
     ms_to_samp = lambda ms: int(round(ms * fs_f / 1000.0))
     n_beats = len(rpeaks)
     TP_mV = np.full(n_beats, np.nan, dtype=np.float64)
@@ -555,19 +639,23 @@ def _find_tp_and_u(
         if next_p_on < t_off_i or next_p_on >= rpeaks[i + 1]:
             continue
 
+        # TP segment spans from T_off of beat i to P_on of beat i+1
         TP_dur_ms[i] = (next_p_on - t_off_i) / fs_f * 1000.0
         span = next_p_on - t_off_i
         if span >= 4:
+            # Trim 20% from each end to avoid T-wave tail and P-wave foot contamination
             pad = int(0.2 * span)
             TP_mV[i] = float(
                 np.median(sig_dia[t_off_i + pad : max(t_off_i + pad + 1, next_p_on - pad)])
             )
 
+        # Search for an interior U-wave peak 20–280 ms after T_off (before next P_on - 15 ms)
         u_lo = t_off_i + s_20ms
         u_hi = min(t_off_i + s_280ms, next_p_on - s_15ms)
         if u_hi - u_lo >= s_80ms:
             u_win = sig_sm[u_lo:u_hi]
             t_ref = max(abs(T_mV[i]) if np.isfinite(T_mV[i]) else 0.05, 0.03)
+            # Require prominence 8%..60% of T-wave height (and >=15 uV) and width 35–220 ms
             pks, props = find_peaks(
                 u_win,
                 prominence=(max(0.015, 0.08 * t_ref), 0.60 * t_ref),
@@ -756,14 +844,17 @@ def extract_ecg_morphology(
             PR_seg_ms[i] = p_wave.pr_seg_ms
 
         if p_wave is not None and (qrs.qrs_on - p_wave.p_off) >= s_12ms:
+            # Prefer PR-segment median as the beat's isoelectric baseline when >= 12 ms wide
             base = float(np.median(sig_dia[p_wave.p_off : qrs.qrs_on + 1]))
             PR_mV[i] = base
         else:
+            # Fallback: 25 ms pre-QRS window when P-wave is missing or PR segment is very short
             b_lo = max(0, qrs.qrs_on - s_25ms)
             base = float(np.median(sig_dia[b_lo : qrs.qrs_on + 1]))
             if p_wave is not None:
                 PR_mV[i] = float(np.median(sig_dia[p_wave.p_off : qrs.qrs_on + 1]))
 
+        # Wave amplitudes in mV relative to the beat's isoelectric baseline
         r_amp = float(sig_dia[r] - base)
         s_amp = float(sig_dia[qrs.s_idx] - base)
         R_mV[i] = r_amp
@@ -774,6 +865,7 @@ def extract_ecg_morphology(
             min_qs = min(q_amp, s_amp)
         else:
             min_qs = min(0.0, s_amp)
+        # Peak-to-trough QRS amplitude (R minus deeper of Q/S)
         QRS_mV[i] = r_amp - min_qs
         J_mV[i] = float(sig_dia[qrs.j_idx] - base)
 
@@ -792,11 +884,13 @@ def extract_ecg_morphology(
             T_dur_ms[i] = (t_wave.t_off - t_wave.t_on) / fs_f * 1000.0
             qt = (t_wave.t_off - qrs.qrs_on) / fs_f * 1000.0
             QT_ms[i] = qt
+            # Bazett rate-corrected QT: QTc = QT / sqrt(RR_seconds)
             if np.isfinite(RR_ms[i]) and 300.0 <= RR_ms[i] <= 2000.0:
                 qtc = qt / np.sqrt(RR_ms[i] / 1000.0)
                 if 250.0 <= qtc <= 650.0:
                     QTc_ms[i] = qtc
             T_mV[i] = float(sig_dia[t_wave.t_pk] - base)
+            # Standard ST level measured at J + 60 ms (or ST midpoint if ST < 60 ms)
             st_pt = (
                 qrs.j_idx + s_60ms
                 if (t_wave.t_on - qrs.j_idx) >= s_60ms
@@ -877,6 +971,7 @@ def export_ecg_morphology_for_recording(
 
 
 def _export_worker(task: tuple[str, str, bool]) -> ExportSummary:
+    """ProcessPoolExecutor worker wrapper for ``export_ecg_morphology_for_recording``."""
     edf_name, channel, overwrite = task
     out_csv, n_beats, polarity = export_ecg_morphology_for_recording(
         edf_name, channel=channel, overwrite=overwrite, quiet=True
@@ -890,7 +985,14 @@ def export_all_recordings(
     overwrite: bool = True,
     workers: int | None = None,
 ) -> None:
-    """Exports beat-level ECG morphology CSVs across all (or selected) EDFs."""
+    """Export beat-level ECG morphology CSVs across all (or selected) EDFs.
+
+    Args:
+        files: Optional list of EDF filenames or stems (defaults to all ``edf_files``).
+        channel: ECG channel label in the EDFs (default ``ECG_CHANNEL``).
+        overwrite: If False, skip recordings whose output CSV already exists.
+        workers: Number of parallel worker processes (capped at 3 to limit RAM).
+    """
     if files:
         by_stem = {p.stem: p.name for p in edf_files}
         target_names = [by_stem.get(Path(f).stem, f) for f in files]
@@ -914,6 +1016,7 @@ def export_all_recordings(
 
 
 def main() -> None:
+    """Parse CLI arguments and run batch ECG morphology CSV export."""
     parser = argparse.ArgumentParser(
         description=(
             "Export compact beat-by-beat ECG morphology & duration CSVs "

@@ -1,3 +1,19 @@
+"""Slow ECG heart-rate phase coupling to N2 sleep spindles: Infraslow (~50 s) vs. ULF (5–55 min).
+
+Inputs
+------
+- `outputs/coupling_dataset/timeseries_1s.csv` (1 s uniform grid with `infraslow_phase_rad`
+  from 0.01–0.04 Hz Hilbert phase, `ulf_phase_rad` from 0.3–3 mHz Hilbert phase,
+  `hr_bpm`, `has_spindle`, and `sigma_power_uv2`).
+
+Outputs
+-------
+- `outputs/figures/coupling/ecg_phase_spindle_coupling_main.png`: 2x2 figure comparing
+  occupancy-normalized spindle rate (%Δ) and C3 sigma power (%Δ) across 12 30° phase bins
+  of the ~50 s infraslow HR cycle (Panel A) vs. the 5–55 min ULF HR cycle (Panel B),
+  against empirical ECG ΔHR rulers and 95% circular-shift surrogate null bands.
+"""
+
 from pathlib import Path
 
 import matplotlib
@@ -13,6 +29,7 @@ from matplotlib.ticker import FuncFormatter
 from initial_edf_parsing.core.paths import COUPLING_DATASET_DIR, COUPLING_FIG_DIR
 from initial_edf_parsing.coupling.stats import label_n2_bouts
 
+# Target sleep stage (N2), number of 30° phase bins, and circular-shift surrogate parameters
 STAGE = 2
 N_BINS = 12
 N_SURROGATES = 200
@@ -20,6 +37,19 @@ SEED = 42
 
 
 def load_n2_phase_table(csv_path: Path) -> pd.DataFrame:
+    """Load 1 s coupling timeseries, keep N2 bouts, and compute bout- and night-centered ΔHR.
+
+    Parameters
+    ----------
+    csv_path : Path
+        Path to `timeseries_1s.csv`.
+
+    Returns
+    -------
+    pd.DataFrame
+        Clean N2 rows with `bout_id`, `dhr_bout` (HR minus bout mean, bpm), and
+        `dhr_rec` (HR minus recording mean, bpm).
+    """
     ts = pd.read_csv(
         csv_path,
         usecols=[
@@ -36,6 +66,7 @@ def load_n2_phase_table(csv_path: Path) -> pd.DataFrame:
     )
     n2 = label_n2_bouts(ts, stage_code=STAGE)
 
+    # Infraslow (~50 s) ΔHR is centered per N2 bout; ULF (5–55 min) ΔHR is centered per night
     n2["dhr_bout"] = n2["hr_bpm"] - n2.groupby("bout_id")["hr_bpm"].transform("mean")
     n2["dhr_rec"] = n2["hr_bpm"] - n2.groupby("recording_id")["hr_bpm"].transform("mean")
 
@@ -51,9 +82,33 @@ def compute_band_phase_summary(
     n_surrogates: int = N_SURROGATES,
     seed: int = SEED,
 ) -> dict[str, np.ndarray]:
+    """Bin N2 spindle rate, sigma power, and ΔHR by ECG-cycle phase with circular-shift nulls.
+
+    Parameters
+    ----------
+    n2 : pd.DataFrame
+        N2 table from `load_n2_phase_table`.
+    phase_col : str
+        Phase column in radians `[-pi, pi]` (`"infraslow_phase_rad"` or `"ulf_phase_rad"`).
+    dhr_col : str
+        Centered HR column in bpm (`"dhr_bout"` or `"dhr_rec"`).
+    min_shift_s : int
+        Minimum circular shift (seconds) for surrogate null generation (60 s for ISO, 600 s for ULF).
+    n_bins : int, optional
+        Number of equal phase bins spanning `[-180°, +180°]` (default: 12 -> 30° per bin).
+    n_surrogates : int, optional
+        Number of circular-shift surrogates per recording (default: 200).
+    seed : int, optional
+        Random seed for reproducibility.
+
+    Returns
+    -------
+    dict[str, np.ndarray]
+        12-element arrays across recordings: `deg` (bin centers in degrees), `dhr_q25/med/q75` (bpm),
+        `sp_q25/med/q75` (%Δ spindle rate), `sig_med` (%Δ sigma power), `occ_med` (% N2 time in bin),
+        and `null_q025/q975` (2.5th–97.5th percentile of group-median circular-shift null).
     """
-    Compute the phase summary for a given band and dhr column.
-    """
+    # Partition [-pi, +pi] into n_bins equal intervals (0 rad = wave peak, +-pi = trough)
     edges = np.linspace(-np.pi, np.pi, n_bins + 1)
     centers_deg = np.degrees((edges[:-1] + edges[1:]) / 2)
     rng = np.random.default_rng(seed)
@@ -62,11 +117,13 @@ def compute_band_phase_summary(
     dhr_rows, sp_rows, sig_rows, occ_rows, surr_rows = [], [], [], [], []
 
     for _, rec_df in valid.groupby("recording_id", sort=True):
+        # Assign each 1 s sample to its 30° phase bin index [0 .. n_bins-1]
         pbin = np.clip(np.digitize(rec_df[phase_col], edges) - 1, 0, n_bins - 1)
         has_sp = rec_df["has_spindle"].to_numpy(dtype=float)
         dhr = rec_df[dhr_col].to_numpy(dtype=float)
         sigma = rec_df["sigma_power_uv2"].to_numpy(dtype=float)
 
+        # Recording-level N2 baselines used to express each bin as % change (%Δ)
         base_sp = float(has_sp.mean())
         base_sig = float(sigma.mean())
         total_seconds = float(len(rec_df))
@@ -83,12 +140,15 @@ def compute_band_phase_summary(
             if n_seconds == 0:
                 continue
 
+            # Occupancy-normalized rates: divide by seconds spent in this bin
             dhr_bin[bin_idx] = float(np.mean(dhr[in_bin]))
             bin_spindle_rate = float(np.mean(has_sp[in_bin]))
             sp_rel_pct[bin_idx] = 100.0 * (bin_spindle_rate - base_sp) / base_sp
             bin_sigma = float(np.mean(sigma[in_bin]))
             sig_rel_pct[bin_idx] = 100.0 * (bin_sigma - base_sig) / base_sig
 
+        # Circular-shift surrogate: roll the spindle binary train by >= min_shift_s
+        # while holding the cardiac phase series fixed to preserve autocorrelation
         n_len = len(has_sp)
         lo = max(1, min(min_shift_s, n_len // 4))
         hi = n_len - lo
@@ -107,6 +167,7 @@ def compute_band_phase_summary(
         sig_rows.append(sig_rel_pct)
         surr_rows.append(rec_null)
 
+    # Stack across all 14 recordings and take the group median at each surrogate iteration
     dhr_matrix = np.vstack(dhr_rows)
     sp_matrix = np.vstack(sp_rows)
     sig_matrix = np.vstack(sig_rows)
@@ -140,9 +201,24 @@ def plot_slow_ecg_phase_figure1(
     ulf: dict[str, np.ndarray],
     output_path: Path,
 ) -> Path:
-    """Render Figure 1: 2x2 grid (height ratio 1 : 2.2) comparing Infraslow (~50 s) vs. ULF (5-55 min)."""
-    c_hr = "#334155"  # slate charcoal: empirical ECG ΔHR ruler
-    c_sp = "#1f77b4"  # blue: occupancy-normalized spindle rate %Δ (solid + IQR ribbon)
+    """Render Figure 1: 2x2 grid (height ratio 1 : 2.2) comparing Infraslow (~50 s) vs. ULF (5–55 min).
+
+    Parameters
+    ----------
+    iso : dict[str, np.ndarray]
+        Phase summary dict for the 0.01–0.04 Hz infraslow band.
+    ulf : dict[str, np.ndarray]
+        Phase summary dict for the 0.3–3 mHz ULF band.
+    output_path : Path
+        Destination PNG file path.
+
+    Returns
+    -------
+    Path
+        Path to the saved PNG figure.
+    """
+    c_hr = "#334155"   # slate charcoal: empirical ECG ΔHR ruler
+    c_sp = "#1f77b4"   # blue: occupancy-normalized spindle rate %Δ (solid + IQR ribbon)
     c_sig = "#d95f02"  # orange: C3 sigma power %Δ (thin dashed, no ribbon)
 
     fig = plt.figure(figsize=(12.2, 6.4))
@@ -172,6 +248,7 @@ def plot_slow_ecg_phase_figure1(
 
     for col_idx, (ax_hr, ax_mod, data, col_title, is_ulf) in enumerate(cols):
         deg = data["deg"]
+        # Wrap endpoints across ±180° so lines and shaded ribbons join seamlessly at the edges
         x_w, dhr_lo = _wrap_circular(deg, data["dhr_q25"])
         _, dhr_med = _wrap_circular(deg, data["dhr_med"])
         _, dhr_hi = _wrap_circular(deg, data["dhr_q75"])
@@ -182,7 +259,7 @@ def plot_slow_ecg_phase_figure1(
         _, null_lo = _wrap_circular(deg, data["null_q025"])
         _, null_hi = _wrap_circular(deg, data["null_q975"])
 
-        # --- Top Row: Compact empirical ECG ΔHR reference ruler ---
+        # Top row: empirical ECG ΔHR reference ruler showing what phase 0° vs ±180° mean in bpm
         ax_hr.axhline(0.0, color="0.65", linewidth=0.9, zorder=1)
         ax_hr.axvline(0.0, color="0.35", linestyle="--", linewidth=1.0, zorder=2)
         ax_hr.fill_between(x_w, dhr_lo, dhr_hi, color=c_hr, alpha=0.18, linewidth=0.0, zorder=2)
@@ -192,7 +269,7 @@ def plot_slow_ecg_phase_figure1(
         ax_hr.spines[["top", "right"]].set_visible(False)
         plt.setp(ax_hr.get_xticklabels(), visible=False)
 
-        # --- Bottom Row: Occupancy-normalized Spindle rate %Δ + thin dashed Sigma %Δ ---
+        # Bottom row: occupancy-normalized spindle rate %Δ + dashed C3 sigma %Δ + 95% null band
         ax_mod.axhline(0.0, color="0.45", linewidth=1.0, zorder=1)
         ax_mod.axvline(0.0, color="0.35", linestyle="--", linewidth=1.0, zorder=2)
         ax_mod.fill_between(
@@ -206,7 +283,7 @@ def plot_slow_ecg_phase_figure1(
         ax_mod.plot(x_w, sig_med, color=c_sig, linestyle="--", linewidth=1.65, zorder=5)
 
         if is_ulf:
-            # Mark sparse ULF crest zone (~2.7% N2 occupancy per 30° bin around 0°).
+            # Highlight the ULF peak zone (-30°..+30°) where N2 occupancy is naturally sparse
             min_occ = float(np.min(data["occ_med"][[5, 6]]))
             for ax in (ax_hr, ax_mod):
                 ax.axvspan(-30.0, 30.0, color="#fde68a", alpha=0.32, zorder=0)

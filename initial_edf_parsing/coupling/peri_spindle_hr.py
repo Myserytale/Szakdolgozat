@@ -1,4 +1,18 @@
-"""Two-figure N2 spindle/sigma–ECG coupling analysis: Main Result (Fig 1) & Robustness Check (Fig 2)."""
+"""Two-figure N2 spindle/sigma–ECG coupling analysis: Main Result (Fig 1) & Robustness Check (Fig 2).
+
+Inputs
+------
+- `outputs/coupling_dataset/timeseries_1s.csv`: 1 s uniform grid (used for the 6-min N2 example).
+- `outputs/coupling_dataset/timeseries_5s.csv` & `timeseries_10s.csv`: 5 s / 10 s grids for lagged CCF.
+- `outputs/coupling_dataset/spindles.csv`: discrete YASA C3 spindle timestamps.
+
+Outputs
+-------
+- `outputs/coupling_dataset/peri_spindle_hr_curves.csv`: 14-night lagged CCFs `[-60 s, +60 s]` + 95% null bounds.
+- `outputs/coupling_dataset/peri_spindle_hr_per_recording.csv`: per-night peak lag, peak r, 0 s r, and max-stat p.
+- `outputs/figures/coupling/n2_spindle_hr_coupling_main.png`: Figure 1 (6-min N2 trace + HR & dHR/dt CCFs).
+- `outputs/figures/coupling/n2_spindle_hr_coupling_robustness.png`: Figure 2 (overnight context + sensitivity).
+"""
 
 from __future__ import annotations
 
@@ -50,7 +64,20 @@ def load_recording_time_series(
     recording_id: str = DEFAULT_RECORDING,
     channel: str = DEFAULT_CHANNEL,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Load 10 s whole-night trace, 1 s trace, and C3 spindles for the selected recording."""
+    """Load 10 s whole-night trace, 1 s trace, and channel spindles for the selected recording.
+
+    Parameters
+    ----------
+    recording_id : str, optional
+        Recording stem (e.g., `"BB0008_SP6"`).
+    channel : str, optional
+        EEG channel for discrete spindle markers (default: `"C3"`).
+
+    Returns
+    -------
+    tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]
+        `(rec10, rec1, rec_sp)` sorted by timestamp.
+    """
     ts10 = pd.read_csv(
         COUPLING_DATASET_DIR / "timeseries_10s.csv",
         usecols=[
@@ -96,7 +123,20 @@ def load_recording_time_series(
 
 
 def select_zoom_n2_window(rec1: pd.DataFrame, zoom_dur_s: int = ZOOM_DURATION_S) -> int:
-    """Select an uninterrupted 6-min N2 window with clear sigma bursts and HR oscillations."""
+    """Select an uninterrupted 6-min N2 window with clear sigma bursts and HR oscillations.
+
+    Parameters
+    ----------
+    rec1 : pd.DataFrame
+        1 s uniform grid for one recording (`stage_code`, `hr_bpm`, `sigma_power_uv2`, `t_start_s`).
+    zoom_dur_s : int, optional
+        Target window duration in seconds (default: 360 s = 6 min).
+
+    Returns
+    -------
+    int
+        Start timestamp `t_start_s` (seconds) of the best 6-min N2 window.
+    """
     n_sec = len(rec1)
     win = min(zoom_dur_s, n_sec)
     is_n2 = (
@@ -105,10 +145,12 @@ def select_zoom_n2_window(rec1: pd.DataFrame, zoom_dur_s: int = ZOOM_DURATION_S)
         & np.isfinite(rec1["sigma_power_uv2"].to_numpy(dtype=float))
     )
 
+    # Sliding sum finds windows with the highest count of clean N2 seconds
     counts = np.convolve(is_n2.astype(int), np.ones(win, dtype=int), mode="valid")
     best_count = int(counts.max())
     candidates = np.flatnonzero(counts == best_count)
 
+    # Detrend with a 120 s centered moving average so we score ~50 s fluctuations, not slow drift
     hr_s = rec1["hr_bpm"].rolling(10, center=True, min_periods=1).mean().to_numpy(dtype=float)
     hr_d = hr_s - pd.Series(hr_s).rolling(120, center=True, min_periods=1).mean().to_numpy(dtype=float)
     sig_s = rec1["sigma_power_uv2"].rolling(10, center=True, min_periods=1).median().to_numpy(dtype=float)
@@ -140,7 +182,23 @@ def compute_all_n2_ccfs(
     n_surrogates: int = DEFAULT_N_SURROGATES,
     seed: int = DEFAULT_SEED,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Compute detrended N2 lagged CCFs (-60..+60 s) across all 14 nights for 5 s and 10 s bins."""
+    """Compute detrended N2 lagged CCFs (-60..+60 s) across all 14 nights for 5 s and 10 s bins.
+
+    Sign convention: `lag_s > 0` correlates EEG(t) with Cardiac(t + lag_s), so positive
+    lags indicate EEG changes precede cardiac changes.
+
+    Parameters
+    ----------
+    n_surrogates : int, optional
+        Number of within-bout circular-shift surrogates per recording (default: 200).
+    seed : int, optional
+        Random seed for reproducibility.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, pd.DataFrame]
+        `(curves_df, peaks_df)` with per-lag CCF curves + 95% null bounds and per-night peak stats.
+    """
     eeg_cols = ["sigma_power_uv2", "spindle_prob"]
     cardiac_cols = ["hr_bpm", "dHR_dt"]
     rng = np.random.default_rng(seed)
@@ -228,6 +286,7 @@ def compute_all_n2_ccfs(
                             }
                         )
 
+                    # Omnibus max(|r|) surrogate p-value across all lags corrects for multiple-lag testing
                     pk_idx = int(np.nanargmax(np.abs(obs_r)))
                     obs_abs_max = float(np.abs(obs_r[pk_idx]))
                     null_abs_max = np.nanmax(np.abs(null_mat), axis=1)
@@ -263,6 +322,7 @@ def _select_ccf_subset(
     cardiac_metric: str,
     subject_id: str | None = None,
 ) -> pd.DataFrame:
+    """Filter `ccf_curves` or `ccf_peaks` by bin size, EEG/cardiac metric, and optional subject."""
     mask = (
         (df["bin_sec"] == bin_sec)
         & (df["eeg_metric"] == eeg_metric)
@@ -288,7 +348,13 @@ def plot_ccf_panel(
     legend_note: str = "",
     show_null_band: bool = True,
 ) -> pd.DataFrame:
-    """Plot median & IQR lagged CCF curve with optional 95% circular-shift null band."""
+    """Plot median & IQR lagged CCF curve with optional 95% circular-shift null band.
+
+    Returns
+    -------
+    pd.DataFrame
+        Lag-indexed quartile table (`0.25`, `0.50`, `0.75`) for annotating peak values.
+    """
     sub = _select_ccf_subset(ccf_curves, bin_sec, eeg_metric, cardiac_metric)
     quartiles = sub.groupby("lag_s")["r"].quantile([0.25, 0.50, 0.75]).unstack().sort_index()
     lags = quartiles.index.to_numpy(dtype=float)
@@ -633,6 +699,7 @@ def plot_robustness_figure(
 
 
 def main() -> None:
+    """CLI entrypoint: compute 5 s & 10 s N2 CCFs, save CSV tables, and render Figures 1 & 2."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--recording", default=DEFAULT_RECORDING, help="Recording ID for example segment (e.g. BB0008_SP6).")
     parser.add_argument("--channel", default=DEFAULT_CHANNEL)

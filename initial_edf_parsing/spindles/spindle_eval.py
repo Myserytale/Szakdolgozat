@@ -1,13 +1,21 @@
 """
 Modular Sleep Spindle Comparison Engine
 =======================================
-Evaluates Custom (SciPy Hilbert) vs. YASA spindle detection across five modules:
-1. Sample-level (Point-by-Point) Binary Classification
-2. Event-level (Spindle-by-Spindle) Matching & IoU (Warby et al., 2014 / Lacourse et al., 2019)
-3. Boundary & Temporal Precision (Onset, Offset, Center-to-Center, Duration Error)
-4. Morphological & Spectral Feature Agreement (Pearson r, Bias, Limits of Agreement)
-5. Parameter Sensitivity / Threshold Sweep (PR Curve & F1 Optimization)
-6. Spindle Incidence Across Sleep Stages (Wake, N1, N2, N3, REM)
+Evaluates Custom (SciPy Hilbert) vs. Dip-Bridged vs. YASA spindle detection
+across six evaluation modules on single-channel EEG (256 Hz, µV):
+
+1. Sample-level (Point-by-Point) Binary Classification (F1, IoU, Cohen's κ, MCC).
+2. Event-level (Spindle-by-Spindle) 1-to-1 Greedy Matching & IoU (Warby et al., 2014; Lacourse et al., 2019).
+3. Boundary & Temporal Precision (Onset, Offset, Center-to-Center, Duration Error in ms).
+4. Morphological & Spectral Feature Agreement (Pearson r, Bland-Altman Bias & 95% LoA).
+5. Parameter Sensitivity / Threshold Sweep (0.75–3.0 SD PR Curve & F1 Optimization).
+6. Spindle Incidence Across Sleep Stages (N1, N2, N3, N4, REM) with N2-calibrated YASA RMS.
+
+Inputs:
+    - EDF recording + `_hypart.txt` hypnogram/artifacts loaded via `load_recording`.
+Outputs:
+    - Static 2-panel comparison figure (`outputs/.../spindle_comparison_yasa.png`).
+    - Structured benchmark JSON (`outputs/reports/spindle_comparison_report.json`).
 """
 
 import json
@@ -43,8 +51,15 @@ def compute_sample_metrics(
     valid_mask: np.ndarray,
     fs: int,
 ) -> dict:
-    """Computes sample-by-sample classification metrics restricted to valid (clean N2) samples."""
+    """Compute sample-by-sample classification metrics restricted to valid (clean N2) samples.
+
+    Converts both event lists into boolean masks over `(n_samples,)`, slices to
+    `valid_mask`, and evaluates TP/FP/FN/TN, Precision, Recall, Specificity, F1,
+    global IoU, Cohen's kappa (κ), and Matthews Correlation Coefficient (MCC).
+    """
     n_samples = len(valid_mask)
+    # Build 1D boolean masks and restrict both to clean N2 samples so wake/artifact
+    # zeros do not artificially inflate True Negatives (TN) and Specificity.
     c_mask = create_spindle_mask(n_samples, custom_spindles, as_int=False)[valid_mask]
     y_mask = create_spindle_mask(n_samples, yasa_spindles, as_int=False)[valid_mask]
 
@@ -60,12 +75,14 @@ def compute_sample_metrics(
     f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
     iou_global = tp / (tp + fp + fn) if (tp + fp + fn) > 0 else 0.0
 
+    # Cohen's kappa: observed agreement p_o vs. chance agreement p_e.
     p_o = (tp + tn) / total if total > 0 else 0.0
     p_yes = ((tp + fp) / total) * ((tp + fn) / total) if total > 0 else 0.0
     p_no = ((tn + fn) / total) * ((tn + fp) / total) if total > 0 else 0.0
     p_e = p_yes + p_no
     kappa = (p_o - p_e) / (1.0 - p_e) if (1.0 - p_e) > 0 else 0.0
 
+    # Matthews Correlation Coefficient (balanced even when spindles are rare vs. TN).
     denom = np.sqrt(float(tp + fp) * float(tp + fn) * float(tn + fp) * float(tn + fn))
     mcc = ((tp * tn) - (fp * fn)) / denom if denom > 0 else 0.0
 
@@ -88,7 +105,10 @@ def compute_sample_metrics(
 # Module 2: Event-Level Matching (IoU & 1-to-1 Greedy Matching)
 # ==============================================================================
 def compute_event_iou(sp1: dict, sp2: dict) -> float:
-    """Computes Intersection over Union (Jaccard index) between two spindle intervals."""
+    """Compute Intersection over Union (Jaccard index) between two spindle intervals.
+
+    Both `sp1` and `sp2` use integer sample indices `start` (inclusive) and `end` (exclusive).
+    """
     inter = max(0, min(sp1["end"], sp2["end"]) - max(sp1["start"], sp2["start"]))
     if inter == 0:
         return 0.0
@@ -101,11 +121,16 @@ def match_spindle_events(
     yasa_spindles: list[dict],
     iou_thresh: float = 0.2,
 ) -> dict:
-    """Performs 1-to-1 greedy bipartite matching sorted by descending IoU (Lacourse et al., 2019)."""
+    """Perform 1-to-1 greedy bipartite matching sorted by descending IoU (Lacourse et al., 2019).
+
+    Every `(custom_idx, yasa_idx)` pair with `IoU >= iou_thresh` is ranked highest-IoU
+    first; each custom and YASA event can be matched at most once.
+    """
     candidates = []
     any_overlap_custom = set()
     any_overlap_yasa = set()
 
+    # Collect all overlapping pairs (tracking any IoU > 0 separately from >= iou_thresh).
     for i, c in enumerate(custom_spindles):
         for j, y in enumerate(yasa_spindles):
             iou = compute_event_iou(c, y)
@@ -115,6 +140,7 @@ def match_spindle_events(
                 if iou >= iou_thresh:
                     candidates.append((iou, i, j))
 
+    # Greedily pair highest-IoU matches first to enforce strict 1-to-1 assignment.
     candidates.sort(key=lambda x: x[0], reverse=True)
     matched_c = set()
     matched_y = set()
@@ -168,7 +194,7 @@ def match_spindle_events(
 # Module 3: Boundary & Temporal Alignment Analysis
 # ==============================================================================
 def compute_boundary_metrics(matches: list[dict], fs: int) -> dict:
-    """Computes onset, offset, center, and duration differences (Custom - YASA) in milliseconds."""
+    """Compute onset, offset, center, and duration differences (`Custom - YASA`) in milliseconds."""
     if not matches:
         return {}
 
@@ -179,6 +205,7 @@ def compute_boundary_metrics(matches: list[dict], fs: int) -> dict:
 
     for m in matches:
         c, y = m["custom"], m["yasa"]
+        # Positive values mean Custom occurred later (or lasted longer) than YASA.
         onset_diff_ms.append((c["start"] - y["start"]) / fs * 1000.0)
         offset_diff_ms.append((c["end"] - y["end"]) / fs * 1000.0)
         c_mid = 0.5 * (c["start"] + c["end"])
@@ -187,6 +214,7 @@ def compute_boundary_metrics(matches: list[dict], fs: int) -> dict:
         dur_diff_ms.append((c["dur"] - y["dur"]) * 1000.0)
 
     def _stats(arr):
+        """Summarize a 1D error array (ms) with mean, SD, median, and MAE."""
         a = np.asarray(arr, dtype=float)
         return {
             "mean_ms": round(float(np.mean(a)), 1),
@@ -207,7 +235,11 @@ def compute_boundary_metrics(matches: list[dict], fs: int) -> dict:
 # Module 4: Morphological & Spectral Feature Agreement
 # ==============================================================================
 def compute_feature_agreement(matches: list[dict]) -> dict:
-    """Compares duration (s), peak amplitude (uV), and frequency (Hz) on matched spindles."""
+    """Compare duration (s), peak amplitude (µV), and frequency (Hz) on matched spindles.
+
+    Computes group means/SDs, Bland-Altman bias (`mean(Custom - YASA)`), MAE,
+    95% Limits of Agreement (`bias ± 1.96 * SD`), and Pearson correlation (`r`, `p`).
+    """
     if len(matches) < 2:
         return {}
 
@@ -249,7 +281,12 @@ def run_parameter_sweeps(
     min_part_sec=0.05,
     peak_offset_std=0.5,
 ) -> dict:
-    """Sweeps detector `std_thresh` (0.75 to 3.0 SD) for Custom & Bridged against YASA."""
+    """Sweep detector `std_thresh` (0.75 to 3.0 SD) for Custom & Bridged against YASA.
+
+    Precomputes the 11-16 Hz bandpass signal and Hilbert envelope once, then
+    evaluates event-level Precision, Recall, F1, and mean IoU at 0.25 SD steps.
+    """
+    # Filter and compute Hilbert envelope once up front so the sweep loop is fast.
     sos = butter(4, freq_range, btype="bandpass", fs=fs, output="sos")
     sigma = sosfiltfilt(sos, signal)
     envelope = np.abs(hilbert(sigma))
@@ -332,10 +369,16 @@ def compute_stage_comparison(
     std_thresh: float = 1.5,
     iou_thresh: float = 0.2,
 ) -> dict:
-    """Compares Custom, Bridged, and YASA spindle incidence across sleep stages (N1, N2, N3, N4, REM)."""
+    """Compare Custom, Bridged, and YASA spindle incidence across sleep stages (N1–N4, REM).
+
+    Uses clean N2 as the baseline distribution for Custom/Bridged and analytically
+    maps YASA's all-sleep RMS threshold to the same N2 1.5-SD level so stage-by-stage
+    densities (spindles/min) are directly comparable.
+    """
     clean = artefacts[:, art_idx] == 0
     is_n2 = clean & (hypnogram == 2)
     all_codes = tuple(c for _, codes in STAGE_GROUPS for c in codes)
+    # Detect across all clean sleep stages (N1, N2, N3, N4, REM), not just N2.
     valid = clean & np.isin(hypnogram, all_codes)
 
     sos = butter(4, (11, 16), btype="bandpass", fs=fs, output="sos")
@@ -365,10 +408,13 @@ def compute_stage_comparison(
     import mne
     from yasa.others import moving_transform, trimbothstd
 
+    # Replicate YASA's internal 11-16 Hz FIR bandpass + 0.3 s sliding RMS transform.
     sig_sigma = mne.filter.filter_data(
         signal.astype(np.float64), fs, 11, 16, l_trans_bandwidth=1.5, h_trans_bandwidth=1.5, method="fir", verbose=0
     )
     _, mrms = moving_transform(x=sig_sigma, sf=fs, window=0.3, step=0.1, method="rms", interp=True)
+    # Target RMS cutoff = N2 mean + 1.5 * 10%-trimmed SD of N2 RMS, then express that
+    # same µV cutoff in z-units of the all-sleep RMS distribution (`rms_param`).
     t_n2 = mrms[hypnogram == 2].mean() + 1.5 * trimbothstd(mrms[hypnogram == 2], cut=0.10)
     mask_all = np.isin(hypnogram, all_codes)
     rms_param = float((t_n2 - mrms[mask_all].mean()) / trimbothstd(mrms[mask_all], cut=0.10))
@@ -409,6 +455,7 @@ def compute_stage_comparison(
     matched_y_b = {m["yasa_idx"] for m in ev_b["matches"]}
 
     def _mid_stage(sp: dict) -> int:
+        """Return the hypnogram stage code at the temporal midpoint of spindle `sp`."""
         return int(hypnogram[(sp["start"] + sp["end"]) // 2])
 
     c_stage = np.array([_mid_stage(sp) for sp in custom], dtype=int)
@@ -416,6 +463,7 @@ def compute_stage_comparison(
     y_stage = np.array([_mid_stage(sp) for sp in yasa_sp], dtype=int)
 
     def _feat_mean(spindles: list[dict], idx: np.ndarray, key: str):
+        """Return rounded mean of feature `key` across selected spindle indices `idx`."""
         vals = [spindles[i][key] for i in idx]
         return round(float(np.mean(vals)), 3) if vals else None
 
@@ -483,7 +531,11 @@ def plot_spindle_comparison_figure(
     bridged_event_metrics: dict,
     out_path: Path | None = None,
 ) -> Path:
-    """Renders a 2-panel comparison: (A) canonical agreement, (B) dip-bridging recovery."""
+    """Render a 2-panel comparison figure: (A) canonical agreement, (B) dip-bridging recovery.
+
+    Each column shows a 5 s clean-N2 window with raw EEG (µV) on top and the
+    11–16 Hz Hilbert envelope (µV) + 1.5/2.0 SD thresholds on the bottom.
+    """
     sos = butter(4, (11, 16), btype="bandpass", fs=fs, output="sos")
     sigma = sosfiltfilt(sos, signal)
     envelope = np.abs(hilbert(sigma))
@@ -520,9 +572,11 @@ def plot_spindle_comparison_figure(
     else:
         m_b = min(event_metrics["matches"], key=lambda m: m["iou"])
 
+    # 2.5 s on each side -> 5.0 s total display window around each example spindle.
     half_win = int(2.5 * fs)
 
     def _window_slice(sp: dict) -> tuple[int, int, np.ndarray]:
+        """Return `(start_sample, end_sample, t_rel_sec)` centered on spindle `sp`."""
         mid = (sp["start"] + sp["end"]) // 2
         s0 = max(0, mid - half_win)
         e0 = min(len(signal), mid + half_win)
@@ -530,6 +584,7 @@ def plot_spindle_comparison_figure(
         return s0, e0, t_rel
 
     def _draw_spans(ax, sp_list, s0, e0, color, edge, ls="-", alpha=0.25, label=None, y_box=None, tag=None):
+        """Overlay shaded or dashed-outline spindle intervals falling inside `[s0, e0)`."""
         used_lbl = False
         for sp in sp_list:
             if sp["end"] > s0 and sp["start"] < e0:
@@ -629,11 +684,16 @@ def run_full_modular_comparison(
     iou_thresh: float = 0.2,
     std_thresh: float = 1.5,
 ) -> dict:
-    """Runs the complete benchmark (Custom & Bridged vs. YASA) on a recording and returns a structured dict."""
+    """Run the complete 6-module benchmark (Custom & Bridged vs. YASA) on one recording.
+
+    Returns a JSON-serializable report dict plus `_plot_context` (raw arrays and
+    event lists needed by `plot_spindle_comparison_figure`).
+    """
     signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
     is_n2 = (hypnogram == 2) & (artefacts[:, art_idx] == 0)
     n2_minutes = float(np.sum(is_n2) / fs / 60.0)
 
+    # Precompute 11-16 Hz sigma trace and Hilbert envelope once for both Custom detectors.
     sos = butter(4, (11, 16), btype="bandpass", fs=fs, output="sos")
     sigma = sosfiltfilt(sos, signal)
     envelope = np.abs(hilbert(sigma))
@@ -672,6 +732,7 @@ def run_full_modular_comparison(
     )
 
     def _compact_ev(ev_dict: dict) -> dict:
+        """Strip large per-event match lists so the JSON report stays compact."""
         return {
             k: v
             for k, v in ev_dict.items()

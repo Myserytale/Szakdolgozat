@@ -1,4 +1,16 @@
-"""Export per-recording frontal, central, and parietal YASA (11–16 Hz) spindle rasters."""
+"""
+Export per-recording frontal, central, and parietal YASA (11–16 Hz) spindle rasters.
+
+For each EDF recording, this script:
+1. Loads 5 scalp EEG channels (`Fp1`, `F3`, `C3`, `C4`, `P3`) in µV at `fs` Hz (256 Hz)
+   along with the hypnogram and per-channel artifact masks.
+2. Detects YASA spindles in clean N2–N4 sleep (`STAGES = (2, 3, 4)`) and restricts
+   events to the Lights-Off -> Lights-On sleep window.
+3. Saves a compressed `.npz` event cache (`outputs/.../spindle_beatmap_events/<stem>.npz`)
+   containing `time_h` (hours from Lights-Off), `frequency_hz`, and `amplitude_uv`.
+4. Renders a 5-row raster + frequency-histogram figure (`<stem>.png`) showing slow
+   (<13 Hz) vs. fast (>=13 Hz) spindle distributions across the night.
+"""
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -12,6 +24,7 @@ from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
 import numpy as np
 
+# Use non-interactive Agg backend so PNG rendering works headlessly in worker processes.
 matplotlib.use("Agg")
 
 from initial_edf_parsing.core.paths import (
@@ -33,6 +46,7 @@ from initial_edf_parsing.core.spindle_beatmap import (
 )
 from initial_edf_parsing.spindles.spindles import detect_yasa_spindles_multichannel
 
+# 5-channel anterior-to-posterior montage (frontal -> central -> parietal).
 CHANNELS = ("Fp1", "F3", "C3", "C4", "P3")
 CHANNEL_TITLES = {
     "Fp1": "Frontal Fp1−A2",
@@ -41,24 +55,36 @@ CHANNEL_TITLES = {
     "C4": "Central C4−A1",
     "P3": "Parietal P3−A2",
 }
-STAGES = (2, 3, 4)
-FREQ_SP = (11, 16)
-F_MIN, F_MAX = 10.75, 16.25
-HIST_BIN_HZ = 0.25
+STAGES = (2, 3, 4)  # NREM N2, N3, N4
+FREQ_SP = (11, 16)  # Spindle passband in Hz
+F_MIN, F_MAX = 10.75, 16.25  # Y-axis frequency limits for raster & histogram bins
+HIST_BIN_HZ = 0.25  # Histogram bin width in Hz
 
 
 @dataclass
 class BeatmapExportResult:
+    """Summary returned by `_process_edf_worker` for one exported recording."""
+
     edf_name: str
     out_path: Path
     counts_summary: str
 
 
 def _collect_recording(edf_path: Path) -> dict:
+    """Load 5 EEG channels, detect YASA spindles, and crop to the sleep window.
+
+    Returns
+    -------
+    dict
+        Keys: `stem` (str), `sleep_duration_h` (float hours), and `events`
+        mapping each channel to `{"time_h", "frequency_hz", "amplitude_uv"}` 1D
+        float arrays (all cropped to `[0, sleep_duration_h]` with finite values).
+    """
     stem = edf_path.stem
     signals, fs, hypnogram, artefacts, art_idx_map = load_multichannel_recording(
         edf_path.name, channels=CHANNELS
     )
+    # Clamp Lights-Off / Lights-On bounds to [0, recording_duration_s].
     lights_off_s, lights_on_s = get_sleep_window_sec(stem)
     duration_s = len(hypnogram) / fs
     lights_off_s = max(0.0, lights_off_s)
@@ -80,6 +106,7 @@ def _collect_recording(edf_path: Path) -> dict:
 
     for channel in CHANNELS:
         detections = spindles_by_channel[channel]
+        # Convert spindle midpoint from sample index -> seconds -> hours since Lights-Off.
         midpoints_h = np.asarray(
             [
                 (0.5 * (sp["start"] + sp["end"]) / fs - lights_off_s) / 3600.0
@@ -89,6 +116,7 @@ def _collect_recording(edf_path: Path) -> dict:
         )
         freqs = np.asarray([sp["freq"] for sp in detections], dtype=float)
         amplitudes = np.asarray([sp["peak_amp"] for sp in detections], dtype=float)
+        # Keep only events whose midpoint falls inside the sleep window with finite metrics.
         keep = (
             (midpoints_h >= 0.0)
             & (midpoints_h <= sleep_duration_h)
@@ -109,9 +137,11 @@ def _collect_recording(edf_path: Path) -> dict:
 
 
 def _render_recording(recording: dict) -> Path:
+    """Render the 5-channel spindle time-frequency raster + marginal histogram PNG."""
     stem = recording["stem"]
     sleep_duration_h = recording["sleep_duration_h"]
 
+    # 5 rows x 2 columns: wide raster on the left, narrow frequency histogram on the right.
     fig = plt.figure(figsize=(15.2, 9.2), constrained_layout=True)
     gs = fig.add_gridspec(
         len(CHANNELS),
@@ -121,6 +151,7 @@ def _render_recording(recording: dict) -> Path:
         hspace=0.28,
     )
 
+    # Use a common histogram x-axis max across all 5 channels so counts are directly comparable.
     hist_xmax = compute_shared_hist_xmax(
         [recording["events"][ch]["frequency_hz"] for ch in CHANNELS],
         f_min=F_MIN,
@@ -131,6 +162,7 @@ def _render_recording(recording: dict) -> Path:
     main_axes: list[plt.Axes] = []
     hist_axes: list[plt.Axes] = []
     for row_idx, channel in enumerate(CHANNELS):
+        # Share X across all rasters (aligned time axis) and Y between each raster & its histogram.
         share_x = main_axes[0] if main_axes else None
         ax = fig.add_subplot(gs[row_idx, 0], sharex=share_x)
         hist_ax = fig.add_subplot(gs[row_idx, 1], sharey=ax)
@@ -161,6 +193,7 @@ def _render_recording(recording: dict) -> Path:
             fontweight="bold",
             loc="left",
         )
+        # Hide inner X tick labels on upper rows to reduce clutter.
         if row_idx < len(CHANNELS) - 1:
             ax.tick_params(axis="x", labelbottom=False)
             hist_ax.tick_params(axis="x", labelbottom=False)
@@ -173,6 +206,7 @@ def _render_recording(recording: dict) -> Path:
     main_axes[-1].set_xlabel("Time from Lights-Off (hours)", fontsize=10.0)
     main_axes[-1].xaxis.set_major_locator(MaxNLocator(nbins=10))
 
+    # Build a manual legend showing the slow (<13 Hz) vs. fast (>=13 Hz) color encoding.
     legend_handles = [
         Line2D(
             [0],
@@ -216,6 +250,7 @@ def _render_recording(recording: dict) -> Path:
 
 
 def _save_event_cache(recording: dict) -> Path:
+    """Save flattened per-channel spindle arrays to a compressed `.npz` cache file."""
     payload = {"sleep_duration_h": np.asarray(recording["sleep_duration_h"])}
     for channel in CHANNELS:
         for field in ("time_h", "frequency_hz", "amplitude_uv"):
@@ -244,6 +279,7 @@ def _process_edf_worker(edf_path: Path) -> BeatmapExportResult:
 
 
 def main() -> None:
+    """CLI entry point: parse arguments and export beatmap rasters across EDFs."""
     parser = argparse.ArgumentParser(
         description="Export full scalp YASA (11–16 Hz) spindle event rasters for EDF recordings."
     )

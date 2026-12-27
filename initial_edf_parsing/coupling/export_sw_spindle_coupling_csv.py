@@ -99,6 +99,7 @@ EVENT_COLUMNS: list[str] = [
 
 
 def _phase_quadrant(deg: float) -> str:
+    """Map slow-wave Hilbert phase in degrees [-180, +180] to 4 physiological quadrants."""
     if -45.0 <= deg <= 45.0:
         return "Up (-45..+45)"
     if 45.0 < deg <= 135.0:
@@ -116,7 +117,28 @@ def extract_viewer_coupling_for_recording(
     overwrite: bool = True,
     quiet: bool = False,
 ) -> dict[str, object]:
-    """Extracts viewer-exact spindle–SW coupling (with ndPAC) for one EDF."""
+    """Extract viewer-exact spindle–SW coupling (with ndPAC) for one EDF recording.
+
+    Parameters
+    ----------
+    edf_name : str
+        Filename of the EDF recording in `Guildford/` (e.g., `"BB0008_SP2.edf"`).
+    channels : list[str] | None, optional
+        Scalp EEG channels to process (default: all 12 `EEG_CHANNELS`).
+    stages : tuple[int, ...], optional
+        NREM sleep stage codes to include (default: `(2, 3, 4)`).
+    freq_broad : tuple[int, int], optional
+        Broadband frequency range (Hz) for YASA relative sigma power (default: `(4, 30)`).
+    overwrite : bool, optional
+        If False and the per-recording CSV exists, skip processing.
+    quiet : bool, optional
+        If True, suppress per-recording progress output.
+
+    Returns
+    -------
+    dict[str, object]
+        Summary dictionary with `recording_id`, `skipped`, and event/tier counts.
+    """
     recording_id = Path(edf_name).stem
     subject_id = recording_id.split("_")[0]
     ch_list = list(channels) if channels is not None else list(EEG_CHANNELS)
@@ -136,12 +158,13 @@ def extract_viewer_coupling_for_recording(
 
     for ch in ch_list:
         sig = np.asarray(signals[ch], dtype=np.float64)
+        # Flip negative-up EDF channels so slow-wave troughs are negative and up-states positive
         if _is_edf_inverted(edf_path, ch):
             sig = -sig
         art_idx = art_idx_map[ch]
         art_mask = artefacts[:, art_idx] != 0
 
-        # Exact sw_coupling_viewer.py pipeline
+        # Run YASA slow-wave detection with coupling=True to compute per-SW ndPAC
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             df_sw = detect_yasa_slow_waves(
@@ -159,10 +182,12 @@ def extract_viewer_coupling_for_recording(
             df_sw["ndPAC"] = pd.to_numeric(df_sw["ndPAC"], errors="coerce").fillna(0.0)
             df_sw = df_sw.reset_index(drop=True)
 
+        # Compute instantaneous 0.3–1.5 Hz slow-wave phase (rad) and 11–16 Hz sigma envelope (uV)
         sw_trace = _bandpass(sig, fs, (0.3, 1.5))
         sw_phase = np.angle(hilbert(sw_trace))
         sp_env = _hilbert_envelope(sig, fs, SPINDLE_BAND)
 
+        # Detect spindles and match each spindle's envelope peak to any overlapping slow wave
         df_sp = _detect_yasa_spindles_df(
             sig, fs, ch, hyp, art_mask, stages, freq_broad, sp_env, sw_phase, df_sw
         )
@@ -258,6 +283,7 @@ def extract_viewer_coupling_for_recording(
 
 
 def _worker(task: tuple) -> dict[str, object]:
+    """ProcessPoolExecutor worker unpacking `(edf_name, channels, stages, freq_broad, overwrite)`."""
     edf_name, channels, stages, freq_broad, overwrite = task
     return extract_viewer_coupling_for_recording(
         edf_name,
@@ -270,7 +296,13 @@ def _worker(task: tuple) -> dict[str, object]:
 
 
 def combine_and_summarize(recording_ids: list[str] | None = None) -> None:
-    """Combines per-recording ndPAC coupling CSVs and writes a summary report CSV."""
+    """Combine per-recording ndPAC coupling CSVs and write a per-(recording, channel) summary CSV.
+
+    Parameters
+    ----------
+    recording_ids : list[str] | None, optional
+        Specific recording stems to combine; if None, combines all CSVs in `PER_REC_NDPAC_DIR`.
+    """
     if recording_ids is not None:
         csv_paths = [
             PER_REC_NDPAC_DIR / f"{rid}.csv"
@@ -382,6 +414,7 @@ def export_all(
 
 
 def main() -> None:
+    """CLI entrypoint for exporting viewer-aligned spindle–SW ndPAC coupling CSVs."""
     parser = argparse.ArgumentParser(
         description=(
             "Export sw_coupling_viewer-aligned spindle-slow-wave coupling CSVs "

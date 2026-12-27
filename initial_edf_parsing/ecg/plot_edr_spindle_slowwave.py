@@ -1,10 +1,38 @@
-"""ECG-Derived Respiration (Zero bpm Used): Spindle Phase-Locking & Slow-Wave Coupling Across 14 EDFs."""
+"""ECG-Derived Respiration (Zero bpm Used): Spindle Phase-Locking & Slow-Wave Coupling Across 14 EDFs.
+
+Generates two multi-panel figures and a summary CSV demonstrating that
+respiratory modulation extracted purely from ECG QRS R-S amplitude (without
+using heart rate / bpm) couples to both sleep spindles and slow-wave activity:
+  - Figure 1 (``ecg_edr_spindle_phase.png``):
+      * Panel A: 22 s raw Stage N2 demo in ``BB0008_SP2`` showing beat-by-beat
+        QRS R-S height (delta-uV), the bandpass-filtered EDR breath wave
+        (0.16–0.38 Hz), and simultaneous C3 EEG (0.5–30 Hz) with fast spindles.
+      * Panel B: Fast (>=13 Hz) and slow (<13 Hz) spindle rate modulation (%)
+        across the CDF-uniformized EDR respiratory phase, compared against
+        local ±5–15 s jitter surrogates (5th–95th percentile band) and Rayleigh
+        phase-locking Z-statistics.
+  - Figure 2 (``ecg_edr_swa_coupling.png``):
+      * Panel C (labeled A): Stage-wise EDR breathing steadiness (0.14–0.42 Hz
+        spectral concentration) across all 14 nights (Wake, REM, N1, N2, SWS).
+      * Panel D (labeled B): Within-night EDR breathing steadiness vs. C3 EEG
+        slow-wave power (0.75–4 Hz), both observed and after linearly
+        partialing out heart rate (constant bpm).
+
+Inputs:
+  - ``compute_edr_spindle_and_swa()`` from ``ecg.py``.
+
+Outputs:
+  - ``REPORTS_DIR / "ecg_edr_spindle_slowwave_summary.csv"``
+  - ``OUT_FIG_DIR / "ecg_edr_spindle_phase.png"`` (160 dpi PNG)
+  - ``OUT_FIG_DIR / "ecg_edr_swa_coupling.png"`` (160 dpi PNG).
+"""
 
 from dataclasses import dataclass
 import sys
 
 import matplotlib
 
+# Use a non-interactive backend when saving to disk unless --show is passed
 if "--show" not in sys.argv:
     matplotlib.use("Agg")
 
@@ -22,6 +50,7 @@ from initial_edf_parsing.ecg.ecg import (
     compute_edr_spindle_and_swa,
 )
 
+# Settings for the 22 s raw demo window and 8 Hz uniform EDR grid
 DEMO_STEM = "BB0008_SP2"
 DEMO_WINDOW_S = (5880.0, 5902.0)
 FS_GRID = 8.0
@@ -32,7 +61,14 @@ OUT_CSV_PATH = REPORTS_DIR / "ecg_edr_spindle_slowwave_summary.csv"
 
 @dataclass(frozen=True)
 class PartialCorrResult:
-    """Linearly residualized correlation and residual arrays."""
+    """Linearly residualized Pearson correlation and residual arrays.
+
+    Attributes:
+        r: Partial Pearson correlation coefficient between ``res_x`` and ``res_y``.
+        p: Two-sided p-value for ``r``.
+        res_x: 1D float array of ``x`` after subtracting its linear OLS fit on ``cov``.
+        res_y: 1D float array of ``y`` after subtracting its linear OLS fit on ``cov``.
+    """
 
     r: float
     p: float
@@ -41,7 +77,17 @@ class PartialCorrResult:
 
 
 def _partial_corr(x: np.ndarray, y: np.ndarray, cov: np.ndarray) -> PartialCorrResult:
-    """Removes linear effect of `cov` from both `x` and `y`."""
+    """Remove the linear effect of covariate ``cov`` from both ``x`` and ``y``.
+
+    Args:
+        x: 1D float predictor array.
+        y: 1D float outcome array.
+        cov: 1D float covariate array (e.g., within-night z-scored heart rate).
+
+    Returns:
+        ``PartialCorrResult`` with residuals and partial Pearson ``(r, p)``.
+    """
+    # Fit degree-1 OLS lines x ~ cov and y ~ cov, then subtract predicted values
     rx = x - np.polyval(np.polyfit(cov, x, 1), cov)
     ry = y - np.polyval(np.polyfit(cov, y, 1), cov)
     r, p = pearsonr(rx, ry)
@@ -49,8 +95,17 @@ def _partial_corr(x: np.ndarray, y: np.ndarray, cov: np.ndarray) -> PartialCorrR
 
 
 def build_summary_df(res: dict) -> pd.DataFrame:
-    """Builds a tidy summary CSV of phase-locking, stage breathing steadiness, and constant-bpm SWA coupling."""
+    """Build a tidy summary CSV of phase-locking, stage breathing steadiness, and SWA coupling.
+
+    Args:
+        res: Result dictionary returned by ``compute_edr_spindle_and_swa()``.
+
+    Returns:
+        Tidy ``pd.DataFrame`` combining ``phase_locking``, ``stage_edr``, and
+        ``swa_coupling`` summary rows.
+    """
     rows: list[dict] = []
+    # 99th percentile of Rayleigh Z across jittered surrogates (null threshold)
     surr_z99 = float(np.percentile(res["surr_z_arr"], 99.0))
     for label, key in [
         ("fast_all_N2", "fast_stats"),
@@ -72,6 +127,7 @@ def build_summary_df(res: dict) -> pd.DataFrame:
             }
         )
 
+    # Summarize 90 s epoch EDR regularity and breathing rate (breaths/min) by AASM stage
     ep_df = res["epoch_df"]
     for st_name in AASM_STAGE_ORDER:
         sub = ep_df[ep_df["stage_label"] == st_name]
@@ -86,6 +142,7 @@ def build_summary_df(res: dict) -> pd.DataFrame:
             }
         )
 
+    # Raw and HR-partialed correlations between within-night z(EDR steadiness) and z(log10 SWA)
     r_raw, p_raw = pearsonr(ep_df["zn_resp_reg"], ep_df["zn_log_swa"])
     part = _partial_corr(
         ep_df["zn_resp_reg"].to_numpy(float),
@@ -107,16 +164,24 @@ def build_summary_df(res: dict) -> pd.DataFrame:
 
 
 def plot_panel_a(ax_top: plt.Axes, ax_bot: plt.Axes, res: dict) -> None:
-    """Panel A: 22 s raw N2 demo of QRS height (EDR breathing) and C3 EEG spindles."""
+    """Plot Panel A: 22 s raw N2 demo of QRS height (EDR breathing) and C3 EEG spindles.
+
+    Args:
+        ax_top: Upper Matplotlib Axes showing beat QRS R-S height and EDR wave.
+        ax_bot: Lower Matplotlib Axes (sharing x) showing 0.5–30 Hz C3 EEG.
+        res: Result dictionary from ``compute_edr_spindle_and_swa()``.
+    """
     d = res["demo"]
     if d is None:
         return
 
     w_dur = d["w1_s"] - d["w0_s"]
+    # Shade detected fast-spindle intervals across both EDR and EEG axes
     for s_s, e_s in d["fast_spans"]:
         ax_top.axvspan(s_s, e_s, color=BAND_COLORS["fast"], alpha=0.22, zorder=0)
         ax_bot.axvspan(s_s, e_s, color=BAND_COLORS["fast"], alpha=0.22, zorder=0)
 
+    # Top subplot: discrete beat-by-beat QRS R-S amplitudes (dots) + bandpass EDR curve
     ax_top.plot(
         d["beat_t_rel_s"],
         d["beat_qrs_centered_uv"],
@@ -147,6 +212,7 @@ def plot_panel_a(ax_top: plt.Axes, ax_bot: plt.Axes, res: dict) -> None:
         fontweight="bold",
     )
 
+    # Bottom subplot: raw C3 EEG (0.5-30 Hz) scaled symmetrically around the 99.6th percentile
     ax_bot.plot(d["t_eeg_s"], d["eeg_c3_uv"], color="#334155", lw=0.85, label="C3 EEG (0.5–30 Hz)")
     e_lim = float(np.percentile(np.abs(d["eeg_c3_uv"]), 99.6)) * 1.45
     ax_bot.set_ylim(-e_lim, e_lim * 1.25)
@@ -171,7 +237,12 @@ def plot_panel_a(ax_top: plt.Axes, ax_bot: plt.Axes, res: dict) -> None:
 
 
 def plot_panel_b(ax: plt.Axes, res: dict) -> None:
-    """Panel B: Fast and slow spindle modulation across the CDF-uniformized EDR respiratory cycle."""
+    """Plot Panel B: fast and slow spindle modulation across the CDF-uniformized EDR cycle.
+
+    Args:
+        ax: Target Matplotlib Axes.
+        res: Result dictionary from ``compute_edr_spindle_and_swa()``.
+    """
     deg = res["bin_centers_deg"]
     fast_pct = res["fast_pct"]
     slow_pct = res["slow_pct"]
@@ -179,6 +250,7 @@ def plot_panel_b(ax: plt.Axes, res: dict) -> None:
     f_st, s_st = res["fast_stats"], res["slow_stats"]
     surr_z99 = float(np.percentile(res["surr_z_arr"], 99.0))
 
+    # Shaded 5th-95th percentile null envelope from local ±5-15 s spindle-time jitter surrogates
     ax.fill_between(
         deg,
         lo,
@@ -188,6 +260,7 @@ def plot_panel_b(ax: plt.Axes, res: dict) -> None:
         label="Local ±5–15 s Surrogates (5th–95th pct)",
     )
     ax.axhline(0.0, color="#64748b", ls=":", lw=1.0)
+    # Fast spindles plotted as bars; slow spindles overlaid as dashed line + markers
     ax.bar(
         deg,
         fast_pct,
@@ -218,6 +291,7 @@ def plot_panel_b(ax: plt.Axes, res: dict) -> None:
     ax.text(-132.0, y_ref_mid + 2.2, "Rising Breath", fontsize=7.6, color="#0f766e", fontweight="bold", ha="center")
     ax.text(0.0, y_ref_mid + 2.4, "Breath Peak", fontsize=7.6, color="#0f766e", ha="center")
 
+    # Vertical dashed line at fast-spindle preferred phase angle + stats summary box
     ax.axvline(f_st["pref_deg"], color="#0f172a", ls="--", lw=1.2, alpha=0.75)
     ax.text(
         0.975,
@@ -245,14 +319,21 @@ def plot_panel_b(ax: plt.Axes, res: dict) -> None:
 
 
 def plot_panel_c(ax: plt.Axes, res: dict) -> None:
-    """Panel C: Stage-wise EDR breathing steadiness across all 14 recordings."""
+    """Plot Panel C: stage-wise EDR breathing steadiness across all 14 recordings.
+
+    Args:
+        ax: Target Matplotlib Axes.
+        res: Result dictionary from ``compute_edr_spindle_and_swa()``.
+    """
     ep_df = res["epoch_df"]
+    # Collapse 90 s epochs to one median breathing steadiness value per (night, stage)
     night_stage = (
         ep_df.groupby(["stem", "subject", "stage_label"])["resp_reg"]
         .median()
         .reset_index()
     )
     x_pos = {st: float(i) for i, st in enumerate(AASM_STAGE_ORDER)}
+    # Fixed-seed horizontal jitter so overlapping night markers remain visible
     rng = np.random.default_rng(7)
 
     for subj, mk, label in [("BB0008", "o", "BB0008 (7 nights)"), ("BB0009", "s", "BB0009 (7 nights)")]:
@@ -260,6 +341,7 @@ def plot_panel_c(ax: plt.Axes, res: dict) -> None:
         xs = np.array([x_pos[s] for s in sub["stage_label"]]) + rng.uniform(-0.11, 0.11, size=len(sub))
         ax.scatter(xs, sub["resp_reg"], color=SUBJECT_COLORS[subj], marker=mk, s=28, alpha=0.45, label=label, zorder=3)
 
+    # Compute 14-night mean and 95% CI across nights for each AASM stage
     piv = night_stage.pivot(index="stem", columns="stage_label", values="resp_reg").reindex(columns=AASM_STAGE_ORDER)
     means = piv.mean(axis=0).to_numpy(float)
     ci95 = 1.96 * piv.std(axis=0, ddof=1).to_numpy(float) / np.sqrt(piv.notna().sum(axis=0).to_numpy(float))
@@ -292,10 +374,20 @@ def plot_panel_c(ax: plt.Axes, res: dict) -> None:
 
 
 def _decile_curve(x: np.ndarray, y: np.ndarray, n_bins: int = 10) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Computes equal-count decile bin means and 95% CIs."""
+    """Compute equal-count decile bin means and 95% confidence intervals.
+
+    Args:
+        x: 1D float x-values used to define quantile bin edges.
+        y: 1D float y-values averaged within each quantile bin.
+        n_bins: Number of equal-count quantile bins (default 10 deciles).
+
+    Returns:
+        ``(x_means, y_means, y_ci95)`` arrays of length ``n_bins``.
+    """
     qs = np.quantile(x, np.linspace(0.0, 1.0, n_bins + 1))
     xm, ym, yci = [], [], []
     for i in range(n_bins):
+        # Include the upper endpoint in the final bin so no boundary point is dropped
         m = (x >= qs[i]) & (x <= qs[i + 1] if i == n_bins - 1 else x < qs[i + 1])
         xm.append(float(np.mean(x[m])))
         ym.append(float(np.mean(y[m])))
@@ -304,21 +396,29 @@ def _decile_curve(x: np.ndarray, y: np.ndarray, n_bins: int = 10) -> tuple[np.nd
 
 
 def plot_panel_d(ax: plt.Axes, res: dict) -> None:
-    """Panel D: EDR breathing steadiness predicts EEG Slow-Wave Power even at constant bpm."""
+    """Plot Panel D: EDR breathing steadiness predicts EEG SWA even at constant bpm.
+
+    Args:
+        ax: Target Matplotlib Axes.
+        res: Result dictionary from ``compute_edr_spindle_and_swa()``.
+    """
     ep_df = res["epoch_df"]
     x_raw = ep_df["zn_resp_reg"].to_numpy(float)
     y_raw = ep_df["delta_log10_swa"].to_numpy(float)
     z_swa = ep_df["zn_log_swa"].to_numpy(float)
     z_hr = ep_df["zn_hr"].to_numpy(float)
 
+    # Observed correlation vs. partial correlation after linear residualization on HR (bpm)
     r_obs, p_obs = pearsonr(x_raw, z_swa)
     part_delta = _partial_corr(x_raw, y_raw, z_hr)
     part_z = _partial_corr(x_raw, z_swa, z_hr)
     r_part_z, p_part_z = pearsonr(part_delta.res_x, part_z.res_y)
 
+    # Faint background scatter of all 90 s epochs + horizontal 1.0x night-average line
     ax.scatter(x_raw, y_raw, color="#64748b", s=6, alpha=0.07, edgecolors="none", zorder=1)
     ax.axhline(0.0, color="#64748b", ls=":", lw=1.0, zorder=2)
 
+    # Overlay 10-decile mean ± 95% CI curves for observed and HR-residualized SWA
     x1, y1, ci1 = _decile_curve(x_raw, y_raw, n_bins=10)
     x2, y2, ci2 = _decile_curve(part_delta.res_x, part_delta.res_y, n_bins=10)
 
@@ -348,6 +448,7 @@ def plot_panel_d(ax: plt.Axes, res: dict) -> None:
         label=f"At Constant Heart Rate (partial r = {r_part_z:+.2f})",
     )
 
+    # Label log10 SWA y-axis in intuitive fold-change multiples relative to night average
     fold_ticks = [0.25, 0.5, 1.0, 2.0, 4.0]
     ax.set_yticks(np.log10(fold_ticks))
     ax.set_yticklabels(["0.25×", "0.5×", "1.0× (Avg)", "2.0×", "4.0×"], fontsize=8.5)
@@ -363,6 +464,7 @@ def plot_panel_d(ax: plt.Axes, res: dict) -> None:
 
 
 def main() -> None:
+    """Compute EDR spindle phase-locking and SWA coupling, save CSV, and render both figures."""
     res = compute_edr_spindle_and_swa(
         demo_stem=DEMO_STEM,
         demo_window_s=DEMO_WINDOW_S,
@@ -375,6 +477,7 @@ def main() -> None:
     print(f"Saved summary CSV: {OUT_CSV_PATH}")
     print(summary_df.round(4).to_string(index=False))
 
+    # Figure 1: 2-column GridSpec where the left column is split into 2 stacked subplots (EDR + EEG)
     fig1 = plt.figure(figsize=(13.6, 5.4))
     gs = fig1.add_gridspec(1, 2, wspace=0.26)
     gs_a = gs[0, 0].subgridspec(2, 1, height_ratios=[1.05, 1.0], hspace=0.14)
@@ -389,6 +492,7 @@ def main() -> None:
     fig1.savefig(OUT_PHASE_PATH, dpi=160)
     print(f"\nSaved figure: {OUT_PHASE_PATH}")
 
+    # Figure 2: 1x2 figure for stage breathing steadiness and HR-controlled SWA coupling
     fig2, (ax_c, ax_d) = plt.subplots(1, 2, figsize=(13.2, 5.2))
     plot_panel_c(ax_c, res)
     plot_panel_d(ax_d, res)

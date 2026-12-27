@@ -1,4 +1,20 @@
-"""Compare cardiac metrics between spindle and non-spindle N2 bins."""
+"""Compare cardiac metrics between spindle and non-spindle N2 bins.
+
+Inputs
+------
+- `outputs/coupling_dataset/timeseries_{bin_sec}s.csv` (1 s, 5 s, or 10 s uniform grids
+  containing `subject_id`, `recording_id`, `t_start_s`, `stage_code`, `has_spindle`,
+  `hr_bpm`, `dHR_dt`, `hrv_hf_1m`, `hrv_hf_2_5m`).
+
+Outputs
+-------
+- `outputs/coupling_dataset/n2_spindle_vs_no_spindle_per_recording.csv`: paired per-night
+  medians during spindle vs. non-spindle N2 bins and their differences.
+- `outputs/coupling_dataset/n2_spindle_vs_no_spindle_summary.csv`: group median [IQR] and
+  exploratory recording-level Wilcoxon signed-rank p-values.
+- `outputs/figures/coupling/n2_spindle_vs_no_spindle_paired_diffs.png`: 2-panel paired
+  difference figure (%Δ for strictly positive metrics, raw Δ for zero-crossing `dHR_dt`).
+"""
 
 from __future__ import annotations
 
@@ -16,6 +32,7 @@ from initial_edf_parsing.core.paths import (
     COUPLING_FIG_DIR as FIGURES_DIR,
 )
 
+# Target sleep stage (2 = N2), default grid resolution (10 s), and cardiac metrics
 STAGE = 2
 DEFAULT_BIN_SEC = 10
 DEFAULT_METRICS = ["hr_bpm", "dHR_dt", "hrv_hf_1m", "hrv_hf_2_5m"]
@@ -29,11 +46,26 @@ from matplotlib.ticker import FuncFormatter
 
 
 def load_n2_bins(bin_sec: int, exclude_boundary_bins: bool = False) -> pd.DataFrame:
-    """Load N2 bins, optionally removing bins near each N2 bout's boundaries."""
+    """Load N2 bins from `timeseries_{bin_sec}s.csv`, optionally trimming bout boundaries.
+
+    Parameters
+    ----------
+    bin_sec : int
+        Timeseries grid bin width in seconds (1, 5, or 10).
+    exclude_boundary_bins : bool, optional
+        If True, drop the first 3 bins and the final bin of each contiguous N2 bout
+        to guard against sleep-stage transition transients.
+
+    Returns
+    -------
+    pd.DataFrame
+        N2-only rows sorted by `(recording_id, t_start_s)` with a `bout_id` column.
+    """
     ts_path = COUPLING_DATASET_DIR / f"timeseries_{bin_sec}s.csv"
     df = pd.read_csv(ts_path)
     df = df.sort_values(["recording_id", "t_start_s"]).reset_index(drop=True)
 
+    # Identify contiguous N2 bouts (reset bout_id on stage or recording transitions)
     is_n2 = df["stage_code"] == STAGE
     bout_change = is_n2.ne(is_n2.shift(1)) | df["recording_id"].ne(df["recording_id"].shift(1))
     df["bout_id"] = bout_change.cumsum()
@@ -51,7 +83,22 @@ def load_n2_bins(bin_sec: int, exclude_boundary_bins: bool = False) -> pd.DataFr
 def summarize_per_recording(
     n2_bins: pd.DataFrame, metrics: list[str]
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Summarize paired medians; recording-level Wilcoxon tests are exploratory."""
+    """Compute within-recording paired medians (spindle vs. non-spindle) and Wilcoxon tests.
+
+    Parameters
+    ----------
+    n2_bins : pd.DataFrame
+        N2 bin table from `load_n2_bins` with `has_spindle` and target `metrics`.
+    metrics : list[str]
+        Cardiac metric column names to compare.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, pd.DataFrame]
+        `(per_rec, summary)` where `per_rec` has 1 row per recording with
+        `{metric}__no_spindle`, `{metric}__spindle`, `{metric}__diff`, and `summary`
+        aggregates across recordings (with exploratory Wilcoxon signed-rank p-values).
+    """
     keys = ["subject_id", "recording_id"]
     required = {*keys, "has_spindle", *metrics}
     missing = required.difference(n2_bins.columns)
@@ -65,6 +112,7 @@ def summarize_per_recording(
     bins = n2_bins.copy()
     bins["has_spindle"] = bins["has_spindle"].astype("int8")
 
+    # Count non-spindle (0) vs. spindle (1) N2 bins per recording
     counts = (
         bins.groupby([*keys, "has_spindle"], observed=True)
         .size()
@@ -73,6 +121,7 @@ def summarize_per_recording(
         .rename(columns={0: "n_no_spindle", 1: "n_spindle"})
         .reset_index()
     )
+    # Compute per-recording median of each cardiac metric separately for has_spindle == 0 and 1
     grouped = bins.groupby([*keys, "has_spindle"], observed=True)[metrics].median()
     expected_columns = pd.MultiIndex.from_product([metrics, [0, 1]])
     wide = grouped.unstack("has_spindle").reindex(columns=expected_columns)
@@ -86,6 +135,7 @@ def summarize_per_recording(
         sp = wide[(metric, 1)].reindex(rec_index).to_numpy(dtype=float)
         paired = np.isfinite(no_sp) & np.isfinite(sp)
         paired_no_sp, paired_sp = no_sp[paired], sp[paired]
+        # Positive diff means the metric is higher during spindle bins than non-spindle bins
         diff = paired_sp - paired_no_sp
 
         per_rec[f"{metric}__no_spindle"] = no_sp
@@ -123,7 +173,22 @@ def _format_stats_summary(
     pct_vals: np.ndarray | None,
     p_val: float,
 ) -> str:
-    """Format compact median [IQR] and exploratory Wilcoxon p summary for one metric."""
+    """Format compact median [IQR] and exploratory Wilcoxon p summary for one metric.
+
+    Parameters
+    ----------
+    raw_vals : np.ndarray
+        Per-recording raw paired differences (`spindle - no_spindle`).
+    pct_vals : np.ndarray | None
+        Per-recording relative % differences, or None for zero-crossing metrics.
+    p_val : float
+        Exploratory Wilcoxon signed-rank p-value across recordings.
+
+    Returns
+    -------
+    str
+        One-line summary label placed above each metric row.
+    """
     raw_q25, raw_med, raw_q75 = np.percentile(raw_vals, [25, 50, 75])
     n_neg = int(np.sum(raw_vals < 0))
     p_str = f"{p_val:.4f}" if np.isfinite(p_val) else "n/a"
@@ -145,7 +210,28 @@ def plot_paired_differences(
     bin_sec: int,
     show: bool = False,
 ) -> Path:
-    """Plot paired differences (%Δ for positive-baseline metrics, raw Δ for zero-crossing)."""
+    """Plot paired differences (%Δ for positive-baseline metrics, raw Δ for zero-crossing).
+
+    Parameters
+    ----------
+    per_rec : pd.DataFrame
+        Per-recording paired table from `summarize_per_recording`.
+    summary : pd.DataFrame
+        Group summary table from `summarize_per_recording`.
+    metrics : list[str]
+        Ordered list of cardiac metric names to display.
+    output_path : Path
+        Destination PNG file path.
+    bin_sec : int
+        Bin size in seconds (used in figure title).
+    show : bool, optional
+        If True, display figure interactively via `plt.show()`.
+
+    Returns
+    -------
+    Path
+        Path to the saved PNG figure.
+    """
     subjects = sorted(per_rec["subject_id"].dropna().astype(str).unique())
     palette = ["#1f77b4", "#d95f02", "#2ca02c", "#9467bd", "#8c564b", "#e377c2"]
     subject_colors = {s: palette[i % len(palette)] for i, s in enumerate(subjects)}
@@ -155,6 +241,8 @@ def plot_paired_differences(
         else {}
     )
 
+    # Split metrics: strictly positive baselines can be normalized to %Δ;
+    # zero-crossing metrics (like dHR_dt) must be plotted in raw physical units
     pct_metrics: list[str] = []
     raw_metrics: list[str] = []
     for metric in metrics:
@@ -183,6 +271,7 @@ def plot_paired_differences(
 
     for ax, (group_metrics, is_pct, title, xlabel) in zip(axes[:, 0], panel_groups):
         y_centers = list(reversed(range(len(group_metrics))))
+        # Vertical dashed line at 0 marks "no difference between spindle and non-spindle bins"
         ax.axvline(0.0, color="0.35", linestyle="--", linewidth=1.1, zorder=1)
 
         all_x: list[np.ndarray] = []
@@ -197,6 +286,7 @@ def plot_paired_differences(
             plot_vals = pct_vals if pct_vals is not None else raw_vals
             all_x.append(plot_vals)
 
+            # Slightly offset subjects vertically within each metric row so dots don't overlap
             subj_arr = paired["subject_id"].astype(str).to_numpy()
             offsets = np.linspace(0.14, -0.14, max(len(subjects), 1))
             for s_idx, subj in enumerate(subjects):
@@ -259,6 +349,7 @@ def plot_paired_differences(
 
 
 def main() -> None:
+    """CLI entrypoint: load N2 bins, summarize paired differences, save CSVs and figure."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-sec", type=int, choices=(1, 5, 10), default=DEFAULT_BIN_SEC)
     parser.add_argument(

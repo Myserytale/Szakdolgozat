@@ -1,10 +1,30 @@
-"""Time-Resolved Sliding-Window Hypnogram-ECG Cross-Correlation Across a Whole Recording."""
+"""Time-Resolved Sliding-Window Hypnogram-ECG Cross-Correlation Across a Whole Recording.
+
+Produces a 2-row figure for a single recording (or all 14 recordings with
+``--export-all``):
+  - Top row: 1 Hz stepped sleep-stage hypnogram (Wake, REM, N1–N4).
+  - Bottom row: 2D time-lag heatmap ``r(t, tau)`` showing the Pearson
+    cross-correlation between ordinal sleep depth (W=0 .. N4=5) and the
+    cleaned R-R interval tachogram (ms) inside a sliding window (default 30 min,
+    stepped every 60 s). With ``--derivative``, correlates Gaussian-smoothed
+    time derivatives (sigma = 15 s) over ±120 s instead of raw state depth.
+
+Inputs:
+  - ``BED_WAKE_CSV``: Lights-off / lights-on timestamps (s).
+  - ``HYPART_DIR/*.hypart``: Sample-rate hypnogram stage codes.
+  - ``<stem>.edf``: Raw EDF containing ECG R-peaks.
+
+Outputs:
+  - ``OUT_FIG_DIR / "hypnogram_ecg_windowed_xcorr.png"`` (for default stem) or
+    ``OUT_FIG_DIR / "windowed_xcorr/<stem>.png"`` (150 dpi PNG).
+"""
 
 import argparse
 from pathlib import Path
 import sys
 import matplotlib
 
+# Use a non-interactive backend when saving to disk unless --show is passed
 if "--show" not in sys.argv:
     matplotlib.use("Agg")
 
@@ -42,9 +62,25 @@ def sliding_window_xcorr(
     lags: np.ndarray,
     min_valid_frac: float = MIN_VALID_FRAC,
 ) -> np.ndarray:
-    """Exact vectorized sliding-window Pearson corr(x[s:s+W], y[s+lag:s+lag+W]) via cumulative sums.
+    """Compute exact vectorized sliding-window Pearson ``r(t, lag)`` via prefix sums.
 
-    Returns an array of shape (len(lags), len(starts)).
+    Evaluates ``corr(x[s : s + W], y[s + lag : s + lag + W])`` for every window
+    start ``s`` in ``starts`` and every integer sample lag in ``lags``, masking
+    NaN/artifact samples without interpolation.
+
+    Args:
+        x: 1D float array (e.g., ordinal sleep depth or its smoothed derivative).
+        y: 1D float array (e.g., 1 Hz R-R interval in ms or its derivative).
+        win_samples: Window width ``W`` in samples (e.g., 1800 for 30 min at 1 Hz).
+        starts: 1D integer array of window start indices on ``x``.
+        lags: 1D integer array of sample lags (negative: ``y`` leads ``x``;
+            positive: ``y`` lags ``x``).
+        min_valid_frac: Minimum fraction of mutually finite samples required
+            inside a window to report a correlation (default 0.50).
+
+    Returns:
+        2D float64 array of shape ``(len(lags), len(starts))`` containing Pearson
+        ``r`` in ``[-1, 1]`` (``NaN`` where valid sample count or variance is too low).
     """
     n = min(len(x), len(y))
     xv = np.asarray(x[:n], dtype=np.float64)
@@ -69,6 +105,7 @@ def sliding_window_xcorr(
         n_eff = n - abs(lag_i)
         if n_eff < win_samples:
             continue
+        # Align xa and ya for this lag and map window start indices into the aligned slice
         if lag_i >= 0:
             xa, ya = xn[:n_eff], yn[lag_i : lag_i + n_eff]
             s_off = starts
@@ -80,11 +117,12 @@ def sliding_window_xcorr(
         if not np.any(ok_s):
             continue
 
+        # Mutually finite sample mask; zero-fill invalid entries so prefix sums stay exact
         m = (np.isfinite(xa) & np.isfinite(ya)).astype(np.float64)
         x0 = np.where(m > 0.0, xa, 0.0)
         y0 = np.where(m > 0.0, ya, 0.0)
 
-        # Prefix sums padded with a leading 0
+        # Prefix sums padded with a leading 0 so sum(a:b) = cs[b] - cs[a] in O(1)
         cs_m = np.concatenate(([0.0], np.cumsum(m)))
         cs_x = np.concatenate(([0.0], np.cumsum(x0)))
         cs_y = np.concatenate(([0.0], np.cumsum(y0)))
@@ -95,6 +133,7 @@ def sliding_window_xcorr(
         idx0 = s_off[ok_s]
         idx1 = idx0 + win_samples
 
+        # Window-wise sums of count, x, y, x^2, y^2, and x*y
         nv = cs_m[idx1] - cs_m[idx0]
         sx = cs_x[idx1] - cs_x[idx0]
         sy = cs_y[idx1] - cs_y[idx0]
@@ -106,6 +145,7 @@ def sliding_window_xcorr(
         r_vals = np.full(len(idx0), np.nan, dtype=np.float64)
         if np.any(valid):
             nvv = nv[valid]
+            # Unnormalized covariance and variances: N*cov = sum(xy) - sum(x)sum(y)/N
             cov = sxy[valid] - (sx[valid] * sy[valid]) / nvv
             vx = sxx[valid] - (sx[valid] ** 2) / nvv
             vy = syy[valid] - (sy[valid] ** 2) / nvv
@@ -129,13 +169,25 @@ def plot_recording_windowed_xcorr(
     derivative: bool = False,
     show: bool = False,
 ) -> None:
-    """Computes and saves a single-panel 2D time-lag windowed hypnogram-ECG cross-correlation map."""
+    """Compute and save a 2D time-lag windowed hypnogram-ECG cross-correlation map.
+
+    Args:
+        stem: Recording stem (e.g., ``"BB0008_SP2"``).
+        windows: Mapping from recording stem to ``(lights_off_s, lights_on_s)``.
+        out_path: Destination PNG file path.
+        window_min: Sliding window width in minutes.
+        step_sec: Step size between consecutive window centers in seconds.
+        derivative: If True, correlate 15 s Gaussian-smoothed derivatives over
+            ±120 s; otherwise correlate raw ordinal sleep depth vs. R-R over ±10 min.
+        show: If True, display the figure interactively via ``plt.show()``.
+    """
     off_s, on_s = windows[stem]
     ecg_d = load_ecg(f"{stem}.edf")
     fs = float(ecg_d["fs"])
     hyp, _, _ = load_hypart(HYPART_DIR / f"{stem}.hypart")
     tach = extract_clean_tachogram(ecg_d["rpeaks"], fs, len(hyp), fs_grid=FS_GRID)
 
+    # Slice both 1 Hz hypnogram and 1 Hz R-R tachogram to [lights-off, lights-on]
     i0, i1 = int(round(off_s * FS_GRID)), int(round(on_s * FS_GRID))
     hyp_1hz = hyp[:: int(round(fs / FS_GRID))][i0:i1]
     rr_1hz = tach["rr_ms"][i0:i1]
@@ -143,9 +195,10 @@ def plot_recording_windowed_xcorr(
     hyp_1hz, rr_1hz = hyp_1hz[:n], rr_1hz[:n]
     dur_h = n / 3600.0
 
+    # Map categorical Guildford stage codes to ordinal sleep depth (Wake=0 .. N4=5)
     depth_1hz = np.array([STAGE_TO_DEPTH.get(int(c), np.nan) for c in hyp_1hz], dtype=np.float64)
 
-    # Sliding-window coordinates (centered in time)
+    # Sliding-window coordinates (centered in time) and cell edges for pcolormesh
     win_s = int(window_min * 60)
     starts = np.arange(0, n - win_s + 1, step_sec, dtype=np.int64)
     t_center_h = (starts + 0.5 * win_s) / 3600.0
@@ -171,6 +224,7 @@ def plot_recording_windowed_xcorr(
         ylabel = "Time Shift τ (min)  [τ < 0: ECG leads | τ > 0: ECG lags]"
         vmax = 0.65
 
+    # Compute (n_lags, n_windows) correlation matrix and lag bin edges
     corr_map = sliding_window_xcorr(x_sig, y_sig, win_s, starts, lags)
     y_edges = np.concatenate(([y_vals[0] - 0.5 * dy], y_vals + 0.5 * dy))
 
@@ -182,6 +236,7 @@ def plot_recording_windowed_xcorr(
     ax_hyp = fig.add_subplot(grid[0, 0])
     ax = fig.add_subplot(grid[1, 0], sharex=ax_hyp)
     cax = fig.add_subplot(grid[1, 1])
+    # Diverging RdBu_r colormap: red = positive r, blue = negative r, light gray = NaN/constant window
     cmap = plt.get_cmap("RdBu_r").copy()
     cmap.set_bad(color="#e2e8f0")
 
@@ -208,6 +263,7 @@ def plot_recording_windowed_xcorr(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=150)
 
+    # Report fraction of windows with valid correlation and median r at zero lag (tau=0)
     idx0 = int(np.argmin(np.abs(lags)))
     r0 = corr_map[idx0]
     med_r0 = float(np.nanmedian(r0)) if np.any(np.isfinite(r0)) else np.nan
@@ -218,6 +274,7 @@ def plot_recording_windowed_xcorr(
 
 
 def main() -> None:
+    """Parse CLI arguments and generate windowed cross-correlation figure(s)."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stem", default=DEFAULT_STEM, help=f"Recording stem to plot (default: {DEFAULT_STEM}).")
     parser.add_argument("--window-min", type=int, default=DEFAULT_WINDOW_MIN, help="Sliding window width in minutes.")

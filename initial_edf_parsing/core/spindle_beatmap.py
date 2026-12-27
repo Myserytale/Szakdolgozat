@@ -1,10 +1,18 @@
-"""Crisp event-level raster/scatter and marginal frequency rendering for sleep spindles."""
+"""Crisp event-level raster/scatter and marginal frequency rendering for sleep spindles.
+
+Inputs:
+    1D arrays of spindle midpoint times (hours from Lights-Off) and spindle frequencies (Hz).
+Outputs:
+    Populated Matplotlib main scatter `Axes` (plus optional right-hand frequency histogram `Axes`)
+    and summary count/percentage dictionary.
+"""
 
 import matplotlib.pyplot as plt
 import numpy as np
 
 from initial_edf_parsing.core.constants import FAST_COLOR, REF_CUTOFF_HZ, SLOW_COLOR
 
+# Default y-axis bounds (Hz) framing the 11-16 Hz spindle passband with 0.25 Hz padding
 DEFAULT_F_MIN = 10.75
 DEFAULT_F_MAX = 16.25
 
@@ -30,9 +38,28 @@ def plot_spindle_raster(
     Every spindle is rendered at uniform visual contrast (no amplitude heatmap),
     colored blue below ``cutoff_hz`` and orange at or above ``cutoff_hz``.
     When ``hist_ax`` is provided, draws a matching marginal frequency histogram.
+
+    Args:
+        ax: Main Matplotlib `Axes` for time (hours) vs. frequency (Hz).
+        t_hours_sp: 1D array of spindle midpoint times in hours from Lights-Off.
+        freqs_sp: 1D array of spindle instantaneous frequencies in Hz.
+        t_max_h: Right x-axis limit (sleep window duration in hours).
+        f_min: Lower frequency bound in Hz.
+        f_max: Upper frequency bound in Hz.
+        cutoff_hz: Reference split between slow (< cutoff) and fast (>= cutoff) spindles.
+        marker_size: Scatter point area in points^2.
+        alpha: Marker opacity.
+        hist_ax: Optional side `Axes` for the horizontal frequency histogram.
+        hist_bin_hz: Histogram bin width in Hz.
+        hist_xmax: Optional shared x-axis ceiling for the histogram counts.
+        show_ref_label: If True, draws a small text tag above the `cutoff_hz` dashed line.
+
+    Returns:
+        Dict with keys `'total'`, `'slow'`, `'fast'`, `'slow_pct'`, `'fast_pct'`, `'max_bin_count'`.
     """
     t_arr = np.asarray(t_hours_sp, dtype=float)
     f_arr = np.asarray(freqs_sp, dtype=float)
+    # Keep only finite events inside both the sleep window [0, t_max_h] and passband [f_min, f_max]
     keep = (
         np.isfinite(t_arr)
         & np.isfinite(f_arr)
@@ -44,6 +71,7 @@ def plot_spindle_raster(
     t_valid = t_arr[keep]
     f_valid = f_arr[keep]
 
+    # Split events into slow (< 13 Hz) and fast (>= 13 Hz) populations
     is_slow = f_valid < cutoff_hz
     is_fast = ~is_slow
     n_total = int(len(t_valid))
@@ -51,6 +79,7 @@ def plot_spindle_raster(
     n_fast = int(np.sum(is_fast))
 
     ax.set_facecolor("#ffffff")
+    # Dashed horizontal reference line separating slow vs. fast spindle bands
     ax.axhline(
         cutoff_hz,
         color="#475569",
@@ -111,6 +140,7 @@ def plot_spindle_raster(
 
     max_bin_count = 0
     if hist_ax is not None:
+        # Draw horizontal frequency histogram aligned to the main raster's y-axis
         hist_ax.set_facecolor("#ffffff")
         bins = np.arange(f_min, f_max + hist_bin_hz * 0.5, hist_bin_hz)
         counts, edges = np.histogram(f_valid, bins=bins)
@@ -136,6 +166,7 @@ def plot_spindle_raster(
             zorder=3,
         )
         max_bin_count = int(counts.max()) if len(counts) else 0
+        # Leave 12% headroom on the count axis unless a shared ceiling was supplied
         xmax = hist_xmax if hist_xmax is not None else max(1.0, max_bin_count * 1.12)
         hist_ax.set_xlim(0.0, xmax)
         hist_ax.set_ylim(f_min, f_max)
@@ -161,7 +192,7 @@ def compute_shared_hist_xmax(
     f_max: float = DEFAULT_F_MAX,
     hist_bin_hz: float = 0.25,
 ) -> float:
-    """Computes a shared histogram x-axis ceiling across multiple channels."""
+    """Computes a shared histogram x-axis ceiling across multiple EEG channels (with 12% headroom)."""
     bins = np.arange(f_min, f_max + hist_bin_hz * 0.5, hist_bin_hz)
     peak = 0
     for arr in freq_arrays:

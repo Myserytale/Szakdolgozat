@@ -189,6 +189,7 @@ TABLE_NAMES: tuple[str, ...] = (
 
 
 def _parse_subject_id(recording_id: str) -> str:
+    """Extract subject prefix (e.g., `'BB0008'`) from `'BB0008_SP2'`."""
     return recording_id.split("_")[0]
 
 
@@ -198,9 +199,27 @@ def _sliding_window_power(
     win_samples: int,
     min_valid_frac: float = 0.80,
 ) -> np.ndarray:
-    """Computes centered sliding-window mean squared power with valid-fraction gating."""
+    """Compute centered sliding-window mean squared power with valid-fraction gating.
+
+    Parameters
+    ----------
+    bp_sig : np.ndarray
+        1D bandpass-filtered signal (e.g., 0.15–0.40 Hz RR series in ms).
+    valid_mask : np.ndarray
+        1D boolean array indicating finite, artifact-free samples.
+    win_samples : int
+        Window width in samples (e.g., 240 samples = 60 s at 4 Hz).
+    min_valid_frac : float, optional
+        Minimum fraction of valid samples required in the window (default: 0.80).
+
+    Returns
+    -------
+    np.ndarray
+        1D float64 power array (units: squared units of `bp_sig`), NaN where valid_frac < threshold.
+    """
     p_raw = np.where(valid_mask, bp_sig * bp_sig, 0.0)
     v_flt = valid_mask.astype(np.float64)
+    # uniform_filter1d computes the window mean; dividing sum_p by frac_v normalizes by valid count only
     sum_p = uniform_filter1d(p_raw, size=win_samples, mode="constant", cval=0.0)
     frac_v = uniform_filter1d(v_flt, size=win_samples, mode="constant", cval=0.0)
     out = np.full(len(bp_sig), np.nan, dtype=np.float64)
@@ -219,9 +238,31 @@ def _detect_channel_events(
     channel: str,
     stages: tuple[int, ...] = DEFAULT_NREM_STAGES,
 ) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray | None]:
-    """Detects clean slow waves, spindles, and SO-spindle coupling on one EEG channel.
+    """Detect clean slow waves, spindles, and SO–spindle coupling on one EEG channel.
 
-    Returns `(slow_waves_df, spindles_df, so_sig)`.
+    Parameters
+    ----------
+    signal : np.ndarray
+        1D positive-up EEG signal in uV (shape `(n_samples,)`, float64).
+    fs : int
+        Sampling rate in Hz (e.g., 256).
+    hypnogram : np.ndarray
+        1D sample-aligned integer sleep-stage hypnogram.
+    art_col : np.ndarray
+        1D artifact flag array for `channel` (`0` = clean, nonzero = artifact).
+    subject_id : str
+        Subject ID (e.g., `"BB0008"`).
+    recording_id : str
+        Recording ID (e.g., `"BB0008_SP2"`).
+    channel : str
+        Scalp EEG channel name (e.g., `"C3"`).
+    stages : tuple[int, ...], optional
+        Sleep stage codes to include in YASA detection (default: `(2, 3, 4)`).
+
+    Returns
+    -------
+    tuple[pd.DataFrame, pd.DataFrame, np.ndarray | None]
+        `(slow_waves_df, spindles_df, so_sig)` matching `SLOW_WAVES_COLUMNS` and `SPINDLES_COLUMNS`.
     """
     n_samples = len(signal)
     fs_f = float(fs)
@@ -380,7 +421,24 @@ def _build_cardiac_timeseries_1s(
     duration_s: float,
     fs_ecg: float = 256.0,
 ) -> tuple[dict[str, np.ndarray], np.ndarray]:
-    """Computes 1 s cardiac/HRV/infraslow/ULF arrays and per-beat Kubios validity mask."""
+    """Compute 1 s cardiac/HRV/infraslow/ULF arrays and per-beat Kubios validity mask.
+
+    Parameters
+    ----------
+    beats_morph_df : pd.DataFrame
+        Beat table with `R_peak_s` (s) and `RR_ms` (ms).
+    duration_s : float
+        Total recording duration in seconds.
+    fs_ecg : float, optional
+        ECG sampling rate in Hz (default: 256.0).
+
+    Returns
+    -------
+    tuple[dict[str, np.ndarray], np.ndarray]
+        `(cardiac_1s, is_valid)` where `cardiac_1s` maps feature names (`hr_bpm`, `dHR_dt`,
+        `hrv_hf_1m`, `hrv_hf_2_5m`, `infraslow_power`, `infraslow_phase_rad`, `ulf_phase_rad`)
+        to 1 Hz arrays of length `floor(duration_s)`, and `is_valid` is a per-beat bool mask.
+    """
     n_sec = int(np.floor(duration_s))
     r_peak_s = beats_morph_df["R_peak_s"].to_numpy(dtype=np.float64)
     rr_ms = beats_morph_df["RR_ms"].to_numpy(dtype=np.float64)
@@ -826,6 +884,7 @@ def build_for_recording(
 
 
 def _worker(task: tuple) -> dict[str, object]:
+    """ProcessPoolExecutor worker unpacking `(edf_name, channels, ts_channel, stages, overwrite)`."""
     edf_name, channels, ts_channel, stages, overwrite = task
     return build_for_recording(
         edf_name,
@@ -838,7 +897,18 @@ def _worker(task: tuple) -> dict[str, object]:
 
 
 def combine_per_recording_tables(recording_ids: list[str] | None = None) -> dict[str, int]:
-    """Concatenates per-recording CSVs into combined tables in `outputs/coupling_dataset/`."""
+    """Concatenate per-recording CSVs into combined tables in `outputs/coupling_dataset/`.
+
+    Parameters
+    ----------
+    recording_ids : list[str] | None, optional
+        Subset of recording stems to combine; if None, combines all CSVs found.
+
+    Returns
+    -------
+    dict[str, int]
+        Mapping from table name to total combined row count.
+    """
     COUPLING_DATASET_DIR.mkdir(parents=True, exist_ok=True)
     row_counts: dict[str, int] = {}
     for tname in TABLE_NAMES:
@@ -907,6 +977,7 @@ def build_all(
 
 
 def main() -> None:
+    """CLI entrypoint for building per-recording and combined coupling CSV tables."""
     parser = argparse.ArgumentParser(
         description=(
             "Build linked beat-, event-, and uniform-grid CSV tables for "
