@@ -1,6 +1,5 @@
 """Export per-recording frontal, central, and parietal YASA (11–16 Hz) spindle rasters."""
 
-from concurrent.futures import ProcessPoolExecutor
 import os
 from pathlib import Path
 import argparse
@@ -12,6 +11,8 @@ from matplotlib.ticker import MaxNLocator
 import numpy as np
 
 matplotlib.use("Agg")
+
+from initial_edf_parsing.core.batch import iter_parallel
 
 from initial_edf_parsing.core.paths import (
     DATA_DIR,
@@ -263,20 +264,15 @@ def main() -> None:
         parser.error(f"EDF file(s) not found: {', '.join(map(str, missing_edfs))}")
 
     n_workers = max(1, int(args.workers))
-    if n_workers <= 1 or len(selected_edfs) <= 1:
-        for edf_path in selected_edfs:
-            print(f"Detecting channel-specific 11–16 Hz YASA spindles: {edf_path.name}")
-            _, out_path, counts = _process_edf_worker(edf_path)
-            print(f"Saved {out_path.relative_to(PROJECT_ROOT)} ({counts})")
-        return
-
-    print(
-        f"Exporting {len(selected_edfs)} YASA (11–16 Hz) spindle rasters "
-        f"across {n_workers} workers..."
-    )
-    with ProcessPoolExecutor(max_workers=n_workers) as pool:
-        for _, out_path, counts in pool.map(_process_edf_worker, selected_edfs):
-            print(f"Saved {out_path.relative_to(PROJECT_ROOT)} ({counts})")
+    if n_workers > 1 and len(selected_edfs) > 1:
+        print(
+            f"Exporting {len(selected_edfs)} YASA (11–16 Hz) spindle rasters "
+            f"across {n_workers} workers..."
+        )
+    for _, out_path, counts in iter_parallel(
+        _process_edf_worker, selected_edfs, workers=n_workers
+    ):
+        print(f"Saved {out_path.relative_to(PROJECT_ROOT)} ({counts})")
 
 
 if __name__ == "__main__":

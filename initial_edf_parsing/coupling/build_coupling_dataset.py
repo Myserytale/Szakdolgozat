@@ -42,7 +42,6 @@ Notes on signal processing & alignment
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
 import os
 from pathlib import Path
 import warnings
@@ -50,10 +49,11 @@ import warnings
 import neurokit2 as nk
 import numpy as np
 import pandas as pd
-import pyedflib
 from scipy.ndimage import uniform_filter1d
-from scipy.signal import butter, hilbert, sosfiltfilt
+from scipy.signal import hilbert
 import yasa
+
+from initial_edf_parsing.core.batch import iter_parallel, resolve_edf_names
 
 from initial_edf_parsing.core.constants import (
     DEFAULT_NREM_STAGES,
@@ -70,6 +70,11 @@ from initial_edf_parsing.core.paths import (
 from initial_edf_parsing.core.reading_working import (
     edf_files,
     load_multichannel_recording,
+)
+from initial_edf_parsing.core.signals import (
+    bandpass_sos as _bandpass_sos,
+    get_edf_inverted_channels as _get_edf_inverted_channels,
+    interpolate_short_nan_gaps_1d as _interpolate_short_gaps,
 )
 from initial_edf_parsing.ecg.ecg import extract_tachogram_from_beats
 from initial_edf_parsing.ecg.export_ecg_morphology_csv import (
@@ -186,56 +191,6 @@ TABLE_NAMES: tuple[str, ...] = (
 
 def _parse_subject_id(recording_id: str) -> str:
     return recording_id.split("_")[0]
-
-
-def _get_edf_inverted_channels(edf_path: Path, channels: list[str]) -> set[str]:
-    """Returns subset of `channels` whose EDF header stores negative-up polarity."""
-    inverted: set[str] = set()
-    with pyedflib.EdfReader(str(edf_path)) as edf:
-        labels = edf.getSignalLabels()
-        for ch in channels:
-            if ch in labels:
-                h = edf.getSignalHeader(labels.index(ch))
-                if float(h["physical_max"]) < float(h["physical_min"]):
-                    inverted.add(ch)
-    return inverted
-
-
-def _bandpass_sos(
-    sig: np.ndarray,
-    fs: float,
-    band: tuple[float, float],
-    order: int = 4,
-) -> np.ndarray:
-    sos = butter(order, band, btype="bandpass", fs=fs, output="sos")
-    return sosfiltfilt(sos, sig)
-
-
-def _interpolate_short_gaps(
-    arr: np.ndarray,
-    max_gap_samples: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Linearly fills NaN gaps up to `max_gap_samples`; returns `(filled, valid_mask)`."""
-    x = np.asarray(arr, dtype=np.float64)
-    n = len(x)
-    finite = np.isfinite(x)
-    if not np.any(finite):
-        return np.zeros(n, dtype=np.float64), np.zeros(n, dtype=bool)
-
-    valid = finite.copy()
-    # Identify NaN runs and mark short interior runs as valid for smooth filtering
-    idx = np.arange(n)
-    is_nan = ~finite
-    padded = np.concatenate(([False], is_nan, [False]))
-    diff = np.diff(padded.astype(np.int8))
-    starts = np.flatnonzero(diff == 1)
-    ends = np.flatnonzero(diff == -1)
-    for s, e in zip(starts, ends):
-        if s > 0 and e < n and (e - s) <= max_gap_samples:
-            valid[s:e] = True
-
-    filled = np.interp(idx, idx[finite], x[finite])
-    return filled, valid
 
 
 def _sliding_window_power(
@@ -923,34 +878,17 @@ def build_all(
     combine: bool = True,
 ) -> None:
     """Runs the coupling dataset builder across all (or selected) EDF recordings."""
-    if files:
-        target_names = [f if f.endswith(".edf") else f"{f}.edf" for f in files]
-    else:
-        target_names = [p.name for p in edf_files]
-
-    n_workers = min(4, os.cpu_count() or 1) if workers is None else max(1, int(workers))
-    if n_workers <= 1 or len(target_names) <= 1:
-        for edf_name in target_names:
-            build_for_recording(
-                edf_name,
-                channels=channels,
-                ts_channel=ts_channel,
-                stages=stages,
-                overwrite=overwrite,
-                quiet=False,
+    target_names = resolve_edf_names(files, edf_files)
+    tasks = [(fn, channels, ts_channel, stages, overwrite) for fn in target_names]
+    for s in iter_parallel(_worker, tasks, workers=workers, default_cap=4):
+        if s.get("skipped"):
+            print(f"{s['recording_id']:10s} | skipped (exists)")
+        else:
+            print(
+                f"{s['recording_id']:10s} | beats={s['beats']:6d} | "
+                f"spindles={s['spindles']:5d} (coupled={s['coupled_spindles']:4d}) | "
+                f"sw={s['slow_waves']:5d} | ts_1s={s['ts_1s']:5d}"
             )
-    else:
-        tasks = [(fn, channels, ts_channel, stages, overwrite) for fn in target_names]
-        with ProcessPoolExecutor(max_workers=n_workers) as pool:
-            for s in pool.map(_worker, tasks):
-                if s.get("skipped"):
-                    print(f"{s['recording_id']:10s} | skipped (exists)")
-                else:
-                    print(
-                        f"{s['recording_id']:10s} | beats={s['beats']:6d} | "
-                        f"spindles={s['spindles']:5d} (coupled={s['coupled_spindles']:4d}) | "
-                        f"sw={s['slow_waves']:5d} | ts_1s={s['ts_1s']:5d}"
-                    )
 
     if combine:
         rec_ids = [Path(fn).stem for fn in target_names] if files else None

@@ -2,35 +2,25 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor
-import os
 from pathlib import Path
+import sys
 
 import numpy as np
-import pyedflib
-from scipy.signal import butter, hilbert, sosfiltfilt
+
+from initial_edf_parsing.core.batch import run_parallel
 
 from initial_edf_parsing.core.constants import FAST_COLOR, SLOW_COLOR
 from initial_edf_parsing.core.paths import DATA_DIR, PROJECT_ROOT
 from initial_edf_parsing.core.reading_working import edf_files, load_recording
+from initial_edf_parsing.core.signals import (
+    hilbert_envelope as _hilbert_envelope,
+    is_edf_inverted as _is_edf_inverted,
+)
 from initial_edf_parsing.psd.export_slow_waves_csv import detect_yasa_slow_waves
 
 HALF_SEC = 1.5
 FAST_BAND = (13.0, 16.0)
 SLOW_BAND = (11.0, 13.0)
-
-
-def _is_edf_inverted(edf_path: Path, channel: str) -> bool:
-    """Returns True when the EDF header stores negative-up polarity."""
-    with pyedflib.EdfReader(str(edf_path)) as edf:
-        labels = edf.getSignalLabels()
-        h = edf.getSignalHeader(labels.index(channel))
-    return float(h["physical_max"]) < float(h["physical_min"])
-
-
-def _hilbert_envelope(signal: np.ndarray, fs: int, band: tuple[float, float]) -> np.ndarray:
-    sos = butter(4, band, btype="bandpass", fs=fs, output="sos")
-    return np.abs(hilbert(sosfiltfilt(sos, signal)))
 
 
 def process_recording(task: tuple[str, str, tuple[int, ...]]) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
@@ -102,8 +92,7 @@ def plot_coupling(channel: str = "C3", stages: tuple[int, ...] = (2, 3, 4), show
         raise FileNotFoundError("No .edf files found in Guildford/.")
 
     tasks = [(p.name, channel, stages) for p in edf_files]
-    with ProcessPoolExecutor(max_workers=min(6, os.cpu_count() or 1)) as pool:
-        results = list(pool.map(process_recording, tasks))
+    results = run_parallel(process_recording, tasks, default_cap=6)
 
     counts = [r[0] for r in results]
     total_sw = sum(counts)

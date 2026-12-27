@@ -7,7 +7,6 @@ artifact-masked EEG and saves per-recording event tables to:
 """
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
 import os
 from pathlib import Path
 import warnings
@@ -15,6 +14,8 @@ import warnings
 import numpy as np
 import pandas as pd
 import yasa
+
+from initial_edf_parsing.core.batch import iter_parallel
 
 from initial_edf_parsing.core.constants import (
     DEFAULT_NREM_STAGES as DEFAULT_STAGES,
@@ -171,31 +172,17 @@ def export_all_recordings(
     workers: int | None = None,
 ) -> None:
     """Exports YASA slow-wave event CSVs across all recordings in DATA_DIR."""
-    n_workers = (
-        min(6, os.cpu_count() or 1) if workers is None else max(1, int(workers))
-    )
-    if n_workers <= 1:
-        for edf_path in edf_files:
-            export_slow_waves_for_recording(
-                edf_path.name,
-                channel=channel,
-                stages=stages,
-                freq_sw=freq_sw,
-                coupling=coupling,
-                overwrite=overwrite,
-            )
-        return
-
     tasks = [
         (edf_path.name, channel, stages, freq_sw, coupling, overwrite)
         for edf_path in edf_files
     ]
-    with ProcessPoolExecutor(max_workers=n_workers) as pool:
-        for edf_name, out_csv, n_events in pool.map(_export_one_worker, tasks):
-            print(
-                f"Saved {n_events:4d} YASA slow waves from {edf_name} ({channel}) "
-                f"-> {out_csv.relative_to(PROJECT_ROOT)}"
-            )
+    for edf_name, out_csv, n_events in iter_parallel(
+        _export_one_worker, tasks, workers=workers, default_cap=6
+    ):
+        print(
+            f"Saved {n_events:4d} YASA slow waves from {edf_name} ({channel}) "
+            f"-> {out_csv.relative_to(PROJECT_ROOT)}"
+        )
 
 
 def main() -> None:

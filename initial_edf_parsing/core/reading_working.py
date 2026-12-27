@@ -20,6 +20,11 @@ from initial_edf_parsing.core.paths import (
     HYPART_DIR,
     PROJECT_ROOT,
 )
+from initial_edf_parsing.core.signals import (
+    contiguous_runs,
+    interpolate_short_gaps,
+    rolling_nanmean,
+)
 
 edf_files = sorted(DATA_DIR.glob("*.edf"))
 
@@ -431,46 +436,6 @@ def get_sleep_window_sec(stem_or_name: str, csv_path: Path = BED_WAKE_CSV) -> tu
     if stem not in windows:
         raise ValueError(f"{stem} not found in {csv_path}")
     return windows[stem]
-
-
-def contiguous_runs(mask: np.ndarray, min_len: int = 1) -> list[tuple[int, int]]:
-    """Returns half-open (start, end) runs where boolean `mask` is True with length >= `min_len`."""
-    arr = np.asarray(mask, dtype=bool)
-    if arr.size == 0:
-        return []
-    edges = np.diff(np.concatenate(([False], arr, [False])).astype(np.int8))
-    starts = np.flatnonzero(edges == 1)
-    ends = np.flatnonzero(edges == -1)
-    return [(int(s), int(e)) for s, e in zip(starts, ends) if (e - s) >= min_len]
-
-
-def rolling_nanmean(arr: np.ndarray, win: int = 5) -> np.ndarray:
-    """Centered rolling mean ignoring NaN values."""
-    arr_f = np.asarray(arr, dtype=np.float64)
-    half = win // 2
-    out = np.full_like(arr_f, np.nan, dtype=np.float64)
-    for idx in range(len(arr_f)):
-        chunk = arr_f[max(0, idx - half) : min(len(arr_f), idx + half + 1)]
-        if np.any(np.isfinite(chunk)):
-            out[idx] = float(np.nanmean(chunk))
-    return out
-
-
-def interpolate_short_gaps(
-    arr_2d: np.ndarray, valid_mask: np.ndarray, max_gap: int = 2
-) -> np.ndarray:
-    """Linearly interpolates interior invalid runs of length <= `max_gap` along axis 0."""
-    out = arr_2d.copy()
-    n = len(valid_mask)
-    for s, e in contiguous_runs(~np.asarray(valid_mask, dtype=bool), min_len=1):
-        if s > 0 and e < n and (e - s) <= max_gap:
-            left = out[s - 1]
-            right = out[e]
-            gap = e - s
-            for k in range(gap):
-                alpha = (k + 1) / (gap + 1)
-                out[s + k] = (1.0 - alpha) * left + alpha * right
-    return out
 
 
 def plot_hypnogram_step(

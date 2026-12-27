@@ -19,18 +19,15 @@ Outputs
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
 import os
 from pathlib import Path
 import warnings
 
-import matplotlib
-
-matplotlib.use("Agg")
-
 import numpy as np
 import pandas as pd
 from scipy.signal import hilbert
+
+from initial_edf_parsing.core.batch import iter_parallel, resolve_edf_names
 
 from initial_edf_parsing.core.constants import (
     DEFAULT_NREM_STAGES as DEFAULT_STAGES,
@@ -48,17 +45,18 @@ from initial_edf_parsing.core.reading_working import (
     edf_files,
     load_multichannel_recording,
 )
-from initial_edf_parsing.coupling.sw_spindle_coupling import (
-    _hilbert_envelope,
-    _is_edf_inverted,
+from initial_edf_parsing.core.signals import (
+    bandpass_sos as _bandpass,
+    circular_summary as _circ_stats,
+    hilbert_envelope as _hilbert_envelope,
+    is_edf_inverted as _is_edf_inverted,
+)
+from initial_edf_parsing.coupling.ndpac import (
+    SPINDLE_BAND,
+    detect_yasa_spindles_with_sw_coupling as _detect_yasa_spindles_df,
+    ndpac_tier as _ndpac_tier,
 )
 from initial_edf_parsing.psd.export_slow_waves_csv import detect_yasa_slow_waves
-from initial_edf_parsing.viewers.sw_coupling_viewer import (
-    SPINDLE_BAND,
-    _bandpass,
-    _detect_yasa_spindles_df,
-    _ndpac_tier,
-)
 
 PER_REC_NDPAC_DIR = COUPLING_PER_RECORDING_DIR / "spindle_sw_ndpac_coupling"
 COMBINED_NDPAC_CSV = COUPLING_DATASET_DIR / "spindle_sw_ndpac_coupling.csv"
@@ -272,19 +270,6 @@ def _worker(task: tuple) -> dict[str, object]:
     )
 
 
-def _circ_stats(phases_rad: np.ndarray) -> tuple[float, float, float]:
-    """Returns `(pref_deg, mvl, upstate_pct)` for an array of phases in radians."""
-    ph = phases_rad[np.isfinite(phases_rad)]
-    if ph.size == 0:
-        return np.nan, np.nan, np.nan
-    z = np.mean(np.exp(1j * ph))
-    return (
-        round(float(np.degrees(np.angle(z))), 2),
-        round(float(np.abs(z)), 4),
-        round(float(np.mean(np.cos(ph) >= 0.0) * 100.0), 2),
-    )
-
-
 def combine_and_summarize(recording_ids: list[str] | None = None) -> None:
     """Combines per-recording ndPAC coupling CSVs and writes a summary report CSV."""
     if recording_ids is not None:
@@ -370,33 +355,16 @@ def export_all(
     workers: int | None = None,
 ) -> None:
     """Exports viewer-aligned spindle–SW coupling CSVs across recordings."""
-    if files:
-        target_names = [f if f.endswith(".edf") else f"{f}.edf" for f in files]
-    else:
-        target_names = [p.name for p in edf_files]
-
-    n_workers = min(4, os.cpu_count() or 1) if workers is None else max(1, int(workers))
-    if n_workers <= 1 or len(target_names) <= 1:
-        for fn in target_names:
-            extract_viewer_coupling_for_recording(
-                fn,
-                channels=channels,
-                stages=stages,
-                freq_broad=freq_broad,
-                overwrite=overwrite,
-                quiet=False,
+    target_names = resolve_edf_names(files, edf_files)
+    tasks = [(fn, channels, stages, freq_broad, overwrite) for fn in target_names]
+    for s in iter_parallel(_worker, tasks, workers=workers, default_cap=4):
+        if s.get("skipped"):
+            print(f"{s['recording_id']:10s} | skipped (exists)")
+        else:
+            print(
+                f"{s['recording_id']:10s} | spindles={s['spindles']:5d} | "
+                f"coupled={s['coupled']:4d} (Strong={s['strong']:3d}, Mod={s['moderate']:3d})"
             )
-    else:
-        tasks = [(fn, channels, stages, freq_broad, overwrite) for fn in target_names]
-        with ProcessPoolExecutor(max_workers=n_workers) as pool:
-            for s in pool.map(_worker, tasks):
-                if s.get("skipped"):
-                    print(f"{s['recording_id']:10s} | skipped (exists)")
-                else:
-                    print(
-                        f"{s['recording_id']:10s} | spindles={s['spindles']:5d} | "
-                        f"coupled={s['coupled']:4d} (Strong={s['strong']:3d}, Mod={s['moderate']:3d})"
-                    )
 
     rec_ids = [Path(fn).stem for fn in target_names] if files else None
     combine_and_summarize(recording_ids=rec_ids)

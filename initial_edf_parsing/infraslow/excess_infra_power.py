@@ -9,7 +9,7 @@ Same method as fsa.py (see infraslow.py), plus:
 import sys
 import matplotlib
 
-if "--show" not in sys.argv:
+if __name__ == "__main__" and "--show" not in sys.argv:
     matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
@@ -22,110 +22,116 @@ from initial_edf_parsing.infraslow.infraslow import compute_eip, integrated_eip
 from initial_edf_parsing.spindles.export_spindles_csv import export_spindles_for_recording
 from initial_edf_parsing.spindles.spindles import load_yasa_spindles_csv
 
-# 1. Settings
-edf_name = "BB0008_SP2.edf"
-channel = "C3"
-fs_down = 4  # rate of the binary spindle signal
 
-# 2. Load data & pre-exported YASA spindles
-signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
-is_n2 = (hypnogram == 2) & (artefacts[:, art_idx] == 0)
+def main() -> None:
+    # 1. Settings
+    edf_name = "BB0008_SP2.edf"
+    channel = "C3"
+    fs_down = 4  # rate of the binary spindle signal
 
-export_spindles_for_recording(edf_name, channel=channel, overwrite=False)
-spindles = load_yasa_spindles_csv(edf_name, fs, allowed_stages={"N2"})
-print(f"{len(spindles)} clean N2 YASA spindles loaded from CSV ({channel})")
+    # 2. Load data & pre-exported YASA spindles
+    signal, fs, hypnogram, artefacts, art_idx = load_recording(edf_name, channel)
+    is_n2 = (hypnogram == 2) & (artefacts[:, art_idx] == 0)
 
-# 3. Excess infra power
-res = compute_eip(spindles, is_n2, fs, fs_down=fs_down)
-f, eip = res["f"], res["eip"]
-segments = res["segments"]
-print(f"Analysed {len(segments)} segments ({sum(map(len, segments)) / fs_down / 60:.1f} min)")
+    export_spindles_for_recording(edf_name, channel=channel, overwrite=False)
+    spindles = load_yasa_spindles_csv(edf_name, fs, allowed_stages={"N2"})
+    print(f"{len(spindles)} clean N2 YASA spindles loaded from CSV ({channel})")
 
-# Peak in the 5-50 mHz infraslow band
-f_mhz = f * 1000
-iso = (f_mhz >= 5) & (f_mhz <= 50)
-peak_f = float(f_mhz[iso][np.argmax(eip[iso])])
-peak_val = float(eip[iso].max())
-int_eip = integrated_eip(f, eip)
+    # 3. Excess infra power
+    res = compute_eip(spindles, is_n2, fs, fs_down=fs_down)
+    f, eip = res["f"], res["eip"]
+    segments = res["segments"]
+    print(f"Analysed {len(segments)} segments ({sum(map(len, segments)) / fs_down / 60:.1f} min)")
 
-print(
-    f"Peak ISO: {peak_f:.2f} mHz (period {1000 / peak_f:.1f} s) | "
-    f"peak EIP {peak_val:.3f} | integrated EIP {int_eip:.2f}"
-)
+    # Peak in the 5-50 mHz infraslow band
+    f_mhz = f * 1000
+    iso = (f_mhz >= 5) & (f_mhz <= 50)
+    peak_f = float(f_mhz[iso][np.argmax(eip[iso])])
+    peak_val = float(eip[iso].max())
+    int_eip = integrated_eip(f, eip)
 
-# 4. Plot
-fig = plt.figure(figsize=(14, 8))
-gs = fig.add_gridspec(2, 2, height_ratios=[1.2, 1])
-show = (f_mhz >= 3) & (f_mhz <= 60)
+    print(
+        f"Peak ISO: {peak_f:.2f} mHz (period {1000 / peak_f:.1f} s) | "
+        f"peak EIP {peak_val:.3f} | integrated EIP {int_eip:.2f}"
+    )
 
-# Panel A: PSD real vs. permutated
-ax1 = fig.add_subplot(gs[0, 0])
-ax1.semilogy(f_mhz[show], res["psd_orig"][show], color="#1f77b4", linewidth=2.0, label="Original spindle train")
-ax1.semilogy(f_mhz[show], res["psd_perm"][show], color="#7f7f7f", linestyle="--", linewidth=1.8, label="Permutated surrogate")
-ax1.set_xlim(3, 60)
-ax1.set_title("PSD of binary spindle signal (3–60 mHz)", fontweight="bold")
-ax1.set_xlabel("Frequency (mHz)")
-ax1.set_ylabel(r"PSD ($\mathrm{units}^2 / \mathrm{Hz}$)")
-ax1.grid(True, which="both", linestyle="--", alpha=0.3)
-ax1.legend(loc="upper right")
+    # 4. Plot
+    fig = plt.figure(figsize=(14, 8))
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.2, 1])
+    show = (f_mhz >= 3) & (f_mhz <= 60)
 
-# Panel B: EIP with peak
-ax2 = fig.add_subplot(gs[0, 1])
-integ = show & (f_mhz <= 35)
-ax2.plot(f_mhz[show], eip[show], color="#d62728", linewidth=2.0, label="EIP")
-ax2.axhline(0, color="black", linestyle=":", alpha=0.7)
-ax2.fill_between(
-    f_mhz[integ],
-    0,
-    np.maximum(0, eip[integ]),
-    color="orange",
-    alpha=0.25,
-    label=f"Integrated EIP (0–35 mHz: {int_eip:.1f})",
-)
-ax2.plot(peak_f, peak_val, marker="o", color="darkred", zorder=5)
-text_x = peak_f - 19.0 if peak_f > 32 else peak_f + 5.0
-text_y = peak_val * 0.88
-ax2.annotate(
-    f"Peak ISO: {peak_f:.1f} mHz\n(period {1000 / peak_f:.1f} s)",
-    xy=(peak_f, peak_val),
-    xytext=(text_x, text_y),
-    arrowprops=dict(arrowstyle="->", color="darkred"),
-    fontweight="bold",
-    bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor="darkred", alpha=0.92),
-)
-ax2.set_xlim(3, 60)
-ax2.set_ylim(min(-0.55, float(eip[show].min()) * 1.15), max(0.68, float(eip[show].max()) * 1.32))
-ax2.set_title(f"Excess Infra Power — {channel} NREM2", fontweight="bold")
-ax2.set_xlabel("Frequency (mHz)")
-ax2.set_ylabel("Excess power (relative)")
-ax2.grid(True, linestyle="--", alpha=0.3)
-ax2.legend(loc="lower right")
+    # Panel A: PSD real vs. permutated
+    ax1 = fig.add_subplot(gs[0, 0])
+    ax1.semilogy(f_mhz[show], res["psd_orig"][show], color="#1f77b4", linewidth=2.0, label="Original spindle train")
+    ax1.semilogy(f_mhz[show], res["psd_perm"][show], color="#7f7f7f", linestyle="--", linewidth=1.8, label="Permutated surrogate")
+    ax1.set_xlim(3, 60)
+    ax1.set_title("PSD of binary spindle signal (3–60 mHz)", fontweight="bold")
+    ax1.set_xlabel("Frequency (mHz)")
+    ax1.set_ylabel(r"PSD ($\mathrm{units}^2 / \mathrm{Hz}$)")
+    ax1.grid(True, which="both", linestyle="--", alpha=0.3)
+    ax1.legend(loc="upper right")
 
-# Panel C: longest clean N2 segment (up to 500 s) + smoothed spindle rate
-ax3 = fig.add_subplot(gs[1, :])
-longest_seg = max(segments, key=len)
-seg = longest_seg[: 500 * fs_down]
-dur_s = int(round(len(seg) / fs_down))
-t = np.arange(len(seg)) / fs_down
-kernel = gaussian(60 * fs_down, std=10 * fs_down)  # 10 s Gaussian smoothing
-onsets = np.diff(seg, prepend=0) > 0  # True at the first sample of each spindle
-rate = np.convolve(onsets, kernel / kernel.sum(), mode="same") * fs_down * 60  # spindles per minute
+    # Panel B: EIP with peak
+    ax2 = fig.add_subplot(gs[0, 1])
+    integ = show & (f_mhz <= 35)
+    ax2.plot(f_mhz[show], eip[show], color="#d62728", linewidth=2.0, label="EIP")
+    ax2.axhline(0, color="black", linestyle=":", alpha=0.7)
+    ax2.fill_between(
+        f_mhz[integ],
+        0,
+        np.maximum(0, eip[integ]),
+        color="orange",
+        alpha=0.25,
+        label=f"Integrated EIP (0–35 mHz: {int_eip:.1f})",
+    )
+    ax2.plot(peak_f, peak_val, marker="o", color="darkred", zorder=5)
+    text_x = peak_f - 19.0 if peak_f > 32 else peak_f + 5.0
+    text_y = peak_val * 0.88
+    ax2.annotate(
+        f"Peak ISO: {peak_f:.1f} mHz\n(period {1000 / peak_f:.1f} s)",
+        xy=(peak_f, peak_val),
+        xytext=(text_x, text_y),
+        arrowprops=dict(arrowstyle="->", color="darkred"),
+        fontweight="bold",
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor="darkred", alpha=0.92),
+    )
+    ax2.set_xlim(3, 60)
+    ax2.set_ylim(min(-0.55, float(eip[show].min()) * 1.15), max(0.68, float(eip[show].max()) * 1.32))
+    ax2.set_title(f"Excess Infra Power — {channel} NREM2", fontweight="bold")
+    ax2.set_xlabel("Frequency (mHz)")
+    ax2.set_ylabel("Excess power (relative)")
+    ax2.grid(True, linestyle="--", alpha=0.3)
+    ax2.legend(loc="lower right")
 
-ax3.fill_between(t, 0, seg, color="#1f77b4", alpha=0.35, step="mid", label="Spindle (1 = on)")
-ax3.set_xlim(0, dur_s)
-ax3.set_ylim(-0.1, 1.3)
-ax3.set_xlabel("Time in segment (s)")
-ax3.set_ylabel("Spindle state", color="#1f77b4")
-ax3_r = ax3.twinx()
-ax3_r.plot(t, rate, color="crimson", linewidth=2.0)
-ax3_r.set_ylabel("Spindle rate (/min)", color="crimson")
-ax3.set_title(f"{dur_s} s clean NREM2 spindle train with smoothed spindle rate", fontweight="bold")
-ax3.grid(True, linestyle="--", alpha=0.3)
+    # Panel C: longest clean N2 segment (up to 500 s) + smoothed spindle rate
+    ax3 = fig.add_subplot(gs[1, :])
+    longest_seg = max(segments, key=len)
+    seg = longest_seg[: 500 * fs_down]
+    dur_s = int(round(len(seg) / fs_down))
+    t = np.arange(len(seg)) / fs_down
+    kernel = gaussian(60 * fs_down, std=10 * fs_down)  # 10 s Gaussian smoothing
+    onsets = np.diff(seg, prepend=0) > 0  # True at the first sample of each spindle
+    rate = np.convolve(onsets, kernel / kernel.sum(), mode="same") * fs_down * 60  # spindles per minute
 
-fig.tight_layout()
-out_path = INFRASLOW_FIG_DIR / "excess_infra_power.png"
-savefig_with_caption(fig, out_path, *PLOT_CAPTIONS["excess_infra_power"], dpi=150)
-print(f"Saved {out_path}")
-if "--show" in sys.argv:
-    plt.show()
-plt.close(fig)
+    ax3.fill_between(t, 0, seg, color="#1f77b4", alpha=0.35, step="mid", label="Spindle (1 = on)")
+    ax3.set_xlim(0, dur_s)
+    ax3.set_ylim(-0.1, 1.3)
+    ax3.set_xlabel("Time in segment (s)")
+    ax3.set_ylabel("Spindle state", color="#1f77b4")
+    ax3_r = ax3.twinx()
+    ax3_r.plot(t, rate, color="crimson", linewidth=2.0)
+    ax3_r.set_ylabel("Spindle rate (/min)", color="crimson")
+    ax3.set_title(f"{dur_s} s clean NREM2 spindle train with smoothed spindle rate", fontweight="bold")
+    ax3.grid(True, linestyle="--", alpha=0.3)
+
+    fig.tight_layout()
+    out_path = INFRASLOW_FIG_DIR / "excess_infra_power.png"
+    savefig_with_caption(fig, out_path, *PLOT_CAPTIONS["excess_infra_power"], dpi=150)
+    print(f"Saved {out_path}")
+    if "--show" in sys.argv:
+        plt.show()
+    plt.close(fig)
+
+
+if __name__ == "__main__":
+    main()

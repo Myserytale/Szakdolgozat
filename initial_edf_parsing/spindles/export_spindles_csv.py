@@ -9,11 +9,11 @@ Columns: start_s, end_s, length_s, sleep_stage, amplitude_uV, frequency_Hz, n_ch
 """
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
 import csv
 import os
 from pathlib import Path
 
+from initial_edf_parsing.core.batch import iter_parallel
 from initial_edf_parsing.core.reading_working import (
     EEG_CHANNELS,
     edf_files,
@@ -149,22 +149,6 @@ def export_all_recordings(
     workers: int | None = None,
 ) -> None:
     """Exports YASA spindle CSVs across all recordings in DATA_DIR."""
-    n_workers = (
-        min(6, os.cpu_count() or 1) if workers is None else max(1, int(workers))
-    )
-    if n_workers <= 1:
-        for edf_path in edf_files:
-            export_spindles_for_recording(
-                edf_path.name,
-                channel=channel,
-                stages=stages,
-                freq_sp=freq_sp,
-                multichannel=multichannel,
-                min_channels=min_channels,
-                overwrite=overwrite,
-            )
-        return
-
     tasks = [
         (
             edf_path.name,
@@ -177,18 +161,19 @@ def export_all_recordings(
         )
         for edf_path in edf_files
     ]
-    with ProcessPoolExecutor(max_workers=n_workers) as pool:
-        for edf_name, out_csv, n_tot, n_ge5 in pool.map(_export_one_edf_worker, tasks):
-            rel_path = out_csv.relative_to(SPINDLES_CSV_DIR.parent)
-            if n_ge5 is not None:
-                print(
-                    f"Saved {n_tot:4d} YASA spindles ({n_ge5:3d} in >=5 ch) "
-                    f"from {edf_name} ({channel}) -> {rel_path}"
-                )
-            else:
-                print(
-                    f"Saved {n_tot:4d} YASA spindles from {edf_name} ({channel}) -> {rel_path}"
-                )
+    for edf_name, out_csv, n_tot, n_ge5 in iter_parallel(
+        _export_one_edf_worker, tasks, workers=workers, default_cap=6
+    ):
+        rel_path = out_csv.relative_to(SPINDLES_CSV_DIR.parent)
+        if n_ge5 is not None:
+            print(
+                f"Saved {n_tot:4d} YASA spindles ({n_ge5:3d} in >=5 ch) "
+                f"from {edf_name} ({channel}) -> {rel_path}"
+            )
+        else:
+            print(
+                f"Saved {n_tot:4d} YASA spindles from {edf_name} ({channel}) -> {rel_path}"
+            )
 
 
 if __name__ == "__main__":

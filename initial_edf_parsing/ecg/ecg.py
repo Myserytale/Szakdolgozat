@@ -21,12 +21,20 @@ from initial_edf_parsing.core.constants import (
     STAGE_SHORT,
     SUBJECT_COLORS,
 )
+from initial_edf_parsing.core.datasets import (
+    _filter_events_to_window,
+    discover_ecg_beat_stems,
+    load_ecg_beats_df,
+    load_hypnogram_from_ecg_csv,
+    load_slow_wave_df,
+    load_spindle_df,
+)
 from initial_edf_parsing.core.paths import (
     BED_WAKE_CSV,
-    ECG_BEATS_CSV_DIR,
     ECG_FIG_DIR,
     ECG_HYP_34_CSV,
     ECG_HYP_CSV,
+    ECG_MORPHOLOGY_CSV_DIR,
     HYPART_DIR,
     PROJECT_ROOT,
     SLOW_WAVES_CSV_DIR,
@@ -37,6 +45,10 @@ from initial_edf_parsing.core.reading_working import (
     load_bed_wake_windows,
     load_hypart,
     load_recording,
+)
+from initial_edf_parsing.core.signals import (
+    hilbert_envelope,
+    rayleigh_stats as _rayleigh_stats,
 )
 
 # ---------------------------------------------------------------------------
@@ -58,68 +70,8 @@ FAST_CUTOFF_HZ = REF_CUTOFF_HZ
 
 
 # ---------------------------------------------------------------------------
-# CSV loaders
+# CSV loaders (re-exported from core.datasets) & per-night table loader
 # ---------------------------------------------------------------------------
-def discover_ecg_beat_stems(beats_dir: Path = ECG_BEATS_CSV_DIR) -> list[str]:
-    """Returns sorted recording stems available in `outputs/ecg_beats_csv/`."""
-    return sorted(p.stem for p in beats_dir.glob("*.csv"))
-
-
-def load_ecg_beats_df(
-    stem: str,
-    usecols: list[str] | tuple[str, ...] | None = None,
-    beats_dir: Path = ECG_BEATS_CSV_DIR,
-) -> pd.DataFrame:
-    """Loads per-beat delineated ECG features for `stem` from `outputs/ecg_beats_csv/`."""
-    csv_path = beats_dir / f"{stem}.csv"
-    if not csv_path.exists():
-        raise FileNotFoundError(
-            f"Beat CSV not found: {csv_path}. Run export_ecg_beats_csv.py first."
-        )
-    return pd.read_csv(csv_path, usecols=list(usecols) if usecols is not None else None)
-
-
-def load_hypnogram_from_ecg_csv(ecg_df: pd.DataFrame, stem: str) -> np.ndarray:
-    """Reconstructs the 1 Hz Lights-Off -> Lights-On hypnogram from the preloaded ECG DataFrame."""
-    subj, sp_str = stem.split("_SP")
-    sub = ecg_df[(ecg_df["subject"] == subj) & (ecg_df["sp"] == int(sp_str))]
-    if sub.empty:
-        raise ValueError(f"No hypnogram rows for {stem} in {ECG_HYP_CSV}")
-    return np.repeat(
-        sub["hypno"].to_numpy(dtype=np.int16),
-        sub["length"].to_numpy(dtype=int),
-    )
-
-
-def _filter_events_to_window(
-    df: pd.DataFrame, start_col: str, end_col: str, off_s: float, on_s: float
-) -> pd.DataFrame:
-    """Filters event DataFrame to [off_s, on_s] and adds relative midpoint columns."""
-    if df.empty:
-        out = df.copy()
-        out["mid_rel_s"] = np.array([], dtype=float)
-        out["t_hour"] = np.array([], dtype=float)
-        return out
-    mid_raw = 0.5 * (df[start_col].to_numpy(float) + df[end_col].to_numpy(float))
-    mask = (mid_raw >= off_s) & (mid_raw <= on_s)
-    sub = df.loc[mask].copy()
-    sub["mid_rel_s"] = mid_raw[mask] - off_s
-    sub["t_hour"] = sub["mid_rel_s"] / 3600.0
-    return sub
-
-
-def load_spindle_df(csv_path: Path, off_s: float, on_s: float) -> pd.DataFrame:
-    """Loads a spindle CSV and filters events to the [off_s, on_s] sleep window."""
-    return _filter_events_to_window(
-        pd.read_csv(csv_path), "start_s", "end_s", off_s, on_s
-    )
-
-
-def load_slow_wave_df(csv_path: Path, off_s: float, on_s: float) -> pd.DataFrame:
-    """Loads a YASA slow-wave event CSV and filters events to the [off_s, on_s] sleep window."""
-    return _filter_events_to_window(pd.read_csv(csv_path), "Start", "End", off_s, on_s)
-
-
 def load_per_night_hypno_ecg(
     ecg_csv_path: Path = ECG_HYP_34_CSV,
     filter_twave_double_count: bool = False,
@@ -271,8 +223,7 @@ def _bandpass_sigma_envelope(
     sig_eeg: np.ndarray, fs: float, band: tuple[float, float], step: int, n_out: int
 ) -> np.ndarray:
     """Computes a 4 s smoothed Hilbert power envelope for `band`, downsampled by `step`."""
-    sos = butter(4, band, btype="bandpass", fs=fs, output="sos")
-    power = np.abs(hilbert(sosfiltfilt(sos, sig_eeg))) ** 2
+    power = hilbert_envelope(sig_eeg, fs, band) ** 2
     roll_win = int(round(4.0 * fs))
     min_p = max(1, int(round(fs)))
     env = (
@@ -282,25 +233,6 @@ def _bandpass_sigma_envelope(
         .to_numpy(float)
     )
     return env[::step][:n_out]
-
-
-def _rayleigh_stats(phases: np.ndarray) -> dict:
-    """Computes circular mean angle, PLV, Rayleigh Z, and p-value."""
-    ph = np.asarray(phases, dtype=np.float64)
-    ph = ph[np.isfinite(ph)]
-    n = len(ph)
-    if n == 0:
-        return {"n": 0, "plv": np.nan, "z": np.nan, "p": np.nan, "pref_deg": np.nan}
-    z_vec = np.mean(np.exp(1j * ph))
-    plv = float(np.abs(z_vec))
-    z_stat = float(n * (plv**2))
-    return {
-        "n": int(n),
-        "plv": plv,
-        "z": z_stat,
-        "p": float(np.exp(-z_stat)),
-        "pref_deg": float(np.degrees(np.angle(z_vec))),
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -402,7 +334,7 @@ def extract_tachogram_from_beats(
     fixpeaks_method: str = "Kubios",
     interpolation_method: str = "linear",
 ) -> dict:
-    """Builds a clean uniform-grid HR/RR tachogram directly from an `ecg_beats_csv` DataFrame."""
+    """Builds a clean uniform-grid HR/RR tachogram directly from an `ecg_morphology_csv` DataFrame."""
     t_peaks = beats_df["R_peak_s"].to_numpy(dtype=np.float64)
     dur = (
         float(duration_s)
@@ -452,10 +384,10 @@ def extract_edr_from_beats(
     """Reconstructs continuous ECG-Derived Respiration (0.16-0.38 Hz) from CSV QRS R-S amplitudes (zero bpm)."""
     t_beats = beats_df["R_peak_s"].to_numpy(dtype=np.float64)
     qrs_uv = (
-        beats_df["R_peak_mV"].to_numpy(dtype=np.float64)
-        - beats_df["S_peak_mV"].to_numpy(dtype=np.float64)
+        beats_df["R_mV"].to_numpy(dtype=np.float64)
+        - beats_df["S_mV"].to_numpy(dtype=np.float64)
     ) * 1000.0
-    rr_ms = beats_df["rr_ms"].to_numpy(dtype=np.float64)
+    rr_ms = beats_df["RR_ms"].to_numpy(dtype=np.float64)
 
     dur = float(duration_s) if duration_s is not None else float(np.nanmax(t_beats))
     n_grid = int(np.floor(dur * float(fs_grid)))
@@ -605,7 +537,7 @@ def compute_micro_and_infraslow(
 ) -> dict:
     """Computes N2 vs. SWS HR infraslow PSD and night-level P3 sigma-HR xcorr (0.006-0.04 Hz).
 
-    Reads R-peaks from `outputs/ecg_beats_csv/` and EEG from EDF only for the P3 sigma envelope.
+    Reads R-peaks from `outputs/ecg_morphology_csv/` and EEG from EDF only for the P3 sigma envelope.
     """
     max_lag = int(round(60.0 * fs_grid))
     nperseg = int(round(256.0 * fs_grid))
@@ -862,7 +794,7 @@ def compute_edr_spindle_and_swa(
         duration_s = len(hyp) / float(hypart_fs)
 
         beats_df = load_ecg_beats_df(
-            stem, usecols=("R_peak_s", "R_peak_mV", "S_peak_mV", "rr_ms")
+            stem, usecols=("R_peak_s", "R_mV", "S_mV", "RR_ms")
         )
         edr_d = extract_edr_from_beats(beats_df, duration_s=duration_s, fs_grid=fs_grid)
         edr_uv, raw_phase = edr_d["edr_uv"], edr_d["raw_phase"]

@@ -35,14 +35,13 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
-
-def _find_contiguous_runs(mask: np.ndarray) -> list[tuple[int, int]]:
-    """Return [start_idx, end_idx) index pairs for True runs in a 1D boolean array."""
-    padded = np.concatenate(([False], mask, [False]))
-    diff = np.diff(padded.astype(np.int8))
-    starts = np.flatnonzero(diff == 1)
-    ends = np.flatnonzero(diff == -1)
-    return [(int(s), int(e)) for s, e in zip(starts, ends)]
+from initial_edf_parsing.core.signals import contiguous_runs
+from initial_edf_parsing.coupling.stats import (
+    detrend_bout_zscore,
+    load_n2_bouts,
+    pooled_bout_ccf,
+    random_bout_shift,
+)
 
 
 def load_recording_time_series(
@@ -142,71 +141,6 @@ def select_zoom_n2_window(rec1: pd.DataFrame, zoom_dur_s: int = ZOOM_DURATION_S)
     return int(rec1["t_start_s"].iloc[best_idx])
 
 
-def _detrend_bout_zscore(arr: np.ndarray, ma_bins: int) -> tuple[np.ndarray, np.ndarray] | None:
-    """Subtract 120 s moving-average trend inside an N2 bout and z-score finite values."""
-    valid = np.isfinite(arr)
-    if int(np.sum(valid)) < max(12, ma_bins // 2):
-        return None
-    trend = pd.Series(arr).rolling(ma_bins, center=True, min_periods=1).mean().to_numpy(dtype=float)
-    resid = arr - trend
-    vals = resid[valid]
-    vals = vals - float(np.mean(vals))
-    sd = float(np.std(vals))
-    if sd <= 1e-9:
-        return None
-    out = np.zeros(len(arr), dtype=float)
-    out[valid] = vals / sd
-    return out, valid
-
-
-def _random_bout_shift(length: int, min_shift_target: int, rng: np.random.Generator) -> int:
-    """Draw a within-bout circular shift offset excluding near-zero lags (< ~30 s)."""
-    min_shift = max(1, min(min_shift_target, length // 4))
-    hi_shift = length - min_shift
-    if hi_shift >= min_shift:
-        return int(rng.integers(min_shift, hi_shift + 1))
-    return int(rng.integers(1, length))
-
-
-def _ccf_for_prepared_bouts(
-    prepared: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
-    lags: np.ndarray,
-) -> np.ndarray:
-    """Compute pooled CCF r(lag) = corr(EEG(t), Cardiac(t + lag)); lag < 0 => heart changes first."""
-    num = np.zeros(len(lags), dtype=float)
-    ss_x = np.zeros(len(lags), dtype=float)
-    ss_y = np.zeros(len(lags), dtype=float)
-    n_pairs = np.zeros(len(lags), dtype=int)
-
-    for x, mx, y, my in prepared:
-        n_len = len(x)
-        for li, lag in enumerate(lags):
-            if lag >= 0:
-                if lag >= n_len:
-                    continue
-                xa, ma = x[: n_len - lag], mx[: n_len - lag]
-                yb, mb = y[lag:], my[lag:]
-            else:
-                if -lag >= n_len:
-                    continue
-                xa, ma = x[-lag:], mx[-lag:]
-                yb, mb = y[: n_len + lag], my[: n_len + lag]
-            joint = ma & mb
-            cnt = int(np.sum(joint))
-            if cnt < 8:
-                continue
-            xv = xa[joint]
-            yv = yb[joint]
-            num[li] += float(np.dot(xv, yv))
-            ss_x[li] += float(np.dot(xv, xv))
-            ss_y[li] += float(np.dot(yv, yv))
-            n_pairs[li] += cnt
-
-    denom = np.sqrt(ss_x * ss_y)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return np.where((denom > 1e-12) & (n_pairs >= 16), num / denom, np.nan)
-
-
 def compute_all_n2_ccfs(
     n_surrogates: int = DEFAULT_N_SURROGATES,
     seed: int = DEFAULT_SEED,
@@ -220,29 +154,19 @@ def compute_all_n2_ccfs(
     peak_rows: list[dict[str, object]] = []
 
     for bin_sec in (5, 10):
-        ts = (
-            pd.read_csv(
-                COUPLING_DATASET_DIR / f"timeseries_{bin_sec}s.csv",
-                usecols=[
-                    "subject_id",
-                    "recording_id",
-                    "t_start_s",
-                    "stage_code",
-                    *eeg_cols,
-                    *cardiac_cols,
-                ],
-            )
-            .sort_values(["recording_id", "t_start_s"])
-            .reset_index(drop=True)
+        n2 = load_n2_bouts(
+            bin_sec,
+            MIN_CCF_BOUT_SEC,
+            usecols=[
+                "subject_id",
+                "recording_id",
+                "t_start_s",
+                "stage_code",
+                *eeg_cols,
+                *cardiac_cols,
+            ],
+            stage_code=STAGE,
         )
-
-        is_n2 = ts["stage_code"] == STAGE
-        ts["bout_id"] = (
-            is_n2.ne(is_n2.shift(1)) | ts["recording_id"].ne(ts["recording_id"].shift(1))
-        ).cumsum()
-        n2 = ts.loc[is_n2].copy()
-        min_bins = max(1, int(np.ceil(MIN_CCF_BOUT_SEC / bin_sec)))
-        n2 = n2[n2.groupby("bout_id")["bout_id"].transform("size") >= min_bins].copy()
 
         max_lag_bins = int(round(MAX_LAG_SEC / bin_sec))
         lags = np.arange(-max_lag_bins, max_lag_bins + 1, dtype=int)
@@ -257,7 +181,12 @@ def compute_all_n2_ccfs(
             n2_hours = float(len(rec_df) * bin_sec) / 3600.0
 
             detr_cache: dict[str, list[tuple[np.ndarray, np.ndarray] | None]] = {
-                col: [_detrend_bout_zscore(b[col].to_numpy(dtype=float), ma_bins) for b in bouts]
+                col: [
+                    detrend_bout_zscore(
+                        b[col].to_numpy(dtype=float), method="moving_avg", ma_bins=ma_bins
+                    )
+                    for b in bouts
+                ]
                 for col in [*eeg_cols, *cardiac_cols]
             }
 
@@ -271,15 +200,19 @@ def compute_all_n2_ccfs(
                     if not prepared:
                         continue
 
-                    obs_r = _ccf_for_prepared_bouts(prepared, lags)
+                    obs_r = pooled_bout_ccf(
+                        prepared, lags, min_bout_pairs=8, min_total_pairs=16
+                    )[0]
 
                     null_mat = np.full((n_surrogates, len(lags)), np.nan, dtype=float)
                     for s_idx in range(n_surrogates):
                         shifted = []
                         for x, mx, y, my in prepared:
-                            sh = _random_bout_shift(len(y), min_shift_bins, rng)
+                            sh = random_bout_shift(len(y), min_shift_bins, rng)
                             shifted.append((x, mx, np.roll(y, sh), np.roll(my, sh)))
-                        null_mat[s_idx] = _ccf_for_prepared_bouts(shifted, lags)
+                        null_mat[s_idx] = pooled_bout_ccf(
+                            shifted, lags, min_bout_pairs=8, min_total_pairs=16
+                        )[0]
 
                     null_med = np.nanmedian(null_mat, axis=0)
                     null_q025 = np.nanpercentile(null_mat, 2.5, axis=0)
@@ -759,7 +692,7 @@ def plot_robustness_figure(
     t_h = rec10["t_start_s"].to_numpy(dtype=float) / 3600.0
     dt_h = 10.0 / 3600.0
     is_n2_10 = rec10["stage_code"].to_numpy(dtype=int) == STAGE
-    n2_runs = _find_contiguous_runs(is_n2_10)
+    n2_runs = contiguous_runs(is_n2_10)
 
     for ax in (ax_a_hr, ax_a_sig):
         for s_i, e_i in n2_runs:

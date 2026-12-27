@@ -35,7 +35,6 @@ Directory structure
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
 import os
 from pathlib import Path
 import warnings
@@ -44,6 +43,8 @@ import neurokit2 as nk
 import numpy as np
 import pandas as pd
 from scipy.signal import butter, filtfilt, find_peaks, iirnotch
+
+from initial_edf_parsing.core.batch import iter_parallel, resolve_edf_names
 
 from initial_edf_parsing.core.constants import ECG_CHANNEL, STAGE_NAMES
 from initial_edf_parsing.core.paths import (
@@ -786,29 +787,16 @@ def export_all_recordings(
     workers: int | None = None,
 ) -> None:
     """Exports beat-level ECG morphology CSVs across all (or selected) EDFs."""
-    if files:
-        target_names = [f if f.endswith(".edf") else f"{f}.edf" for f in files]
-    else:
-        target_names = [p.name for p in edf_files]
-
-    n_workers = (
-        min(3, os.cpu_count() or 1) if workers is None else max(1, int(workers))
-    )
-    if n_workers <= 1 or len(target_names) <= 1:
-        for edf_name in target_names:
-            export_ecg_morphology_for_recording(
-                edf_name, channel=channel, overwrite=overwrite
-            )
-        return
-
+    target_names = resolve_edf_names(files, edf_files)
     tasks = [(edf_name, channel, overwrite) for edf_name in target_names]
-    with ProcessPoolExecutor(max_workers=n_workers) as pool:
-        for edf_name, out_csv, n_beats, polarity in pool.map(_export_worker, tasks):
-            pol_str = f"{polarity:+.0f}" if np.isfinite(polarity) else "skip"
-            print(
-                f"Saved {n_beats:6d} beats (polarity={pol_str}) from {edf_name} "
-                f"-> {out_csv.relative_to(PROJECT_ROOT)}"
-            )
+    for edf_name, out_csv, n_beats, polarity in iter_parallel(
+        _export_worker, tasks, workers=workers, default_cap=3
+    ):
+        pol_str = f"{polarity:+.0f}" if np.isfinite(polarity) else "skip"
+        print(
+            f"Saved {n_beats:6d} beats (polarity={pol_str}) from {edf_name} "
+            f"-> {out_csv.relative_to(PROJECT_ROOT)}"
+        )
 
 
 def main() -> None:

@@ -15,6 +15,12 @@ from initial_edf_parsing.core.paths import (
     COUPLING_DATASET_DIR,
     COUPLING_FIG_DIR as FIGURES_DIR,
 )
+from initial_edf_parsing.coupling.stats import (
+    detrend_bout_zscore,
+    load_n2_bouts,
+    pooled_bout_ccf,
+    random_bout_shift as _random_bout_shift,
+)
 
 STAGE = 2
 DEFAULT_BIN_SEC = 5
@@ -33,22 +39,6 @@ if __name__ == "__main__" and "--show" not in sys.argv:
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
-
-
-def load_n2_bouts(bin_sec: int, min_bout_sec: int) -> pd.DataFrame:
-    """Load N2 bins from timeseries_{bin_sec}s.csv and keep contiguous bouts >= min_bout_sec."""
-    ts_path = COUPLING_DATASET_DIR / f"timeseries_{bin_sec}s.csv"
-    df = pd.read_csv(ts_path)
-    df = df.sort_values(["recording_id", "t_start_s"]).reset_index(drop=True)
-
-    is_n2 = df["stage_code"] == STAGE
-    bout_change = is_n2.ne(is_n2.shift(1)) | df["recording_id"].ne(df["recording_id"].shift(1))
-    df["bout_id"] = bout_change.cumsum()
-
-    n2 = df.loc[is_n2].copy()
-    min_bins = max(int(np.ceil(min_bout_sec / bin_sec)), 1)
-    bout_sizes = n2.groupby("bout_id")["bout_id"].transform("size")
-    return n2.loc[bout_sizes >= min_bins].copy()
 
 
 def _centered_spearman(bout_pairs: list[tuple[np.ndarray, np.ndarray]]) -> tuple[float, int, int]:
@@ -77,15 +67,6 @@ def _centered_spearman(bout_pairs: list[tuple[np.ndarray, np.ndarray]]) -> tuple
         return np.nan, n_bouts_used, int(x_all.size)
     # Spearman rank correlation handles skewed HRV distributions without log transforms.
     return float(spearmanr(x_all, y_all).statistic), n_bouts_used, int(x_all.size)
-
-
-def _random_bout_shift(length: int, min_shift_target: int, rng: np.random.Generator) -> int:
-    """Draw a circular shift offset excluding small near-zero lags."""
-    min_shift = max(1, min(min_shift_target, length // 4))
-    hi_shift = length - min_shift
-    if hi_shift >= min_shift:
-        return int(rng.integers(min_shift, hi_shift + 1))
-    return int(rng.integers(1, length))
 
 
 def _circular_shift_null(
@@ -234,63 +215,6 @@ def compute_zero_lag_correlations(
     return per_rec, pd.DataFrame(summary_rows)
 
 
-def _detrend_and_zscore(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
-    """Linearly detrend and z-score finite entries; zero-fill NaNs alongside a boolean mask."""
-    valid = np.isfinite(arr)
-    if int(np.sum(valid)) < 12:
-        return None
-    t_idx = np.flatnonzero(valid).astype(float)
-    vals = arr[valid].astype(float)
-    slope, intercept = np.polyfit(t_idx, vals, 1)
-    resid = vals - (slope * t_idx + intercept)
-    sd = float(np.std(resid))
-    if sd <= 1e-9:
-        return None
-    out = np.zeros(len(arr), dtype=float)
-    out[valid] = resid / sd
-    return out, valid
-
-
-def _ccf_curve_for_bouts(
-    prepared_bouts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
-    lags: np.ndarray,
-) -> tuple[np.ndarray, int]:
-    """Compute pooled normalized cross-correlation r(lag) = corr(EEG(t), Cardiac(t + lag))."""
-    num = np.zeros(len(lags), dtype=float)
-    ss_x = np.zeros(len(lags), dtype=float)
-    ss_y = np.zeros(len(lags), dtype=float)
-    n_pairs = np.zeros(len(lags), dtype=int)
-
-    for x, mx, y, my in prepared_bouts:
-        n_len = len(x)
-        for li, lag in enumerate(lags):
-            if lag >= 0:
-                if lag >= n_len:
-                    continue
-                xa, ma = x[: n_len - lag], mx[: n_len - lag]
-                yb, mb = y[lag:], my[lag:]
-            else:
-                if -lag >= n_len:
-                    continue
-                xa, ma = x[-lag:], mx[-lag:]
-                yb, mb = y[: n_len + lag], my[: n_len + lag]
-            joint = ma & mb
-            cnt = int(np.sum(joint))
-            if cnt < 10:
-                continue
-            xv = xa[joint]
-            yv = yb[joint]
-            num[li] += float(np.dot(xv, yv))
-            ss_x[li] += float(np.dot(xv, xv))
-            ss_y[li] += float(np.dot(yv, yv))
-            n_pairs[li] += cnt
-
-    denom = np.sqrt(ss_x * ss_y)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        r = np.where((denom > 1e-12) & (n_pairs >= 20), num / denom, np.nan)
-    return r, int(np.median(n_pairs)) if np.any(n_pairs > 0) else 0
-
-
 def compute_lagged_ccf(
     n2_bouts: pd.DataFrame,
     bin_sec: int,
@@ -324,22 +248,22 @@ def compute_lagged_ccf(
         for c_col in cardiac_cols:
             prepared: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
             for bout in bouts_list:
-                px = _detrend_and_zscore(bout[eeg_col].to_numpy(dtype=float))
-                py = _detrend_and_zscore(bout[c_col].to_numpy(dtype=float))
+                px = detrend_bout_zscore(bout[eeg_col].to_numpy(dtype=float), method="linear")
+                py = detrend_bout_zscore(bout[c_col].to_numpy(dtype=float), method="linear")
                 if px is not None and py is not None:
                     prepared.append((px[0], px[1], py[0], py[1]))
 
             if not prepared:
                 continue
 
-            obs_r, med_pairs = _ccf_curve_for_bouts(prepared, lags)
+            obs_r, med_pairs = pooled_bout_ccf(prepared, lags)
             null_curves = np.full((n_surrogates, len(lags)), np.nan, dtype=float)
             for s_idx in range(n_surrogates):
                 shifted = []
                 for x, mx, y, my in prepared:
                     shift = _random_bout_shift(len(y), min_shift_target, rng)
                     shifted.append((x, mx, np.roll(y, shift), np.roll(my, shift)))
-                null_curves[s_idx] = _ccf_curve_for_bouts(shifted, lags)[0]
+                null_curves[s_idx] = pooled_bout_ccf(shifted, lags)[0]
 
             null_med = np.nanmedian(null_curves, axis=0)
             null_q025 = np.nanpercentile(null_curves, 2.5, axis=0)

@@ -32,15 +32,17 @@ from initial_edf_parsing.core.reading_working import (
     plot_hypnogram_step,
     rolling_nanmean,
 )
-from initial_edf_parsing.core.spindle_beatmap import plot_spindle_raster
-from initial_edf_parsing.ecg.ecg import (
-    ECG_HYP_CSV,
-    SLOW_WAVES_CSV_DIR,
-    SPINDLES_CSV_DIR,
+from initial_edf_parsing.core.datasets import (
     load_hypnogram_from_ecg_csv,
     load_slow_wave_df,
     load_spindle_df,
 )
+from initial_edf_parsing.core.paths import (
+    ECG_HYP_CSV,
+    SLOW_WAVES_CSV_DIR,
+    SPINDLES_CSV_DIR,
+)
+from initial_edf_parsing.core.spindle_beatmap import plot_spindle_raster
 
 OUT_FIG_DIR = NIGHT_EVOL_FIG_DIR / "per_recording"
 DEFAULT_RECORDING = "BB0008_SP3"

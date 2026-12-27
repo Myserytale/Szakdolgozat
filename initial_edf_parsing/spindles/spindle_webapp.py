@@ -8,6 +8,7 @@ over HTTP.
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 import json
 from pathlib import Path
+import sys
 from urllib.parse import parse_qs, urlparse
 
 from initial_edf_parsing.core.paths import REPORTS_DIR as _reports_dir

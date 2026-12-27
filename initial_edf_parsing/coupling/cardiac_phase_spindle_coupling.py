@@ -11,6 +11,7 @@ from matplotlib.patches import Patch
 from matplotlib.ticker import FuncFormatter
 
 from initial_edf_parsing.core.paths import COUPLING_DATASET_DIR, COUPLING_FIG_DIR
+from initial_edf_parsing.coupling.stats import label_n2_bouts
 
 STAGE = 2
 N_BINS = 12
@@ -19,31 +20,21 @@ SEED = 42
 
 
 def load_n2_phase_table(csv_path: Path) -> pd.DataFrame:
-    ts = (
-        pd.read_csv(
-            csv_path,
-            usecols=[
-                "subject_id",
-                "recording_id",
-                "t_start_s",
-                "stage_code",
-                "has_spindle",
-                "sigma_power_uv2",
-                "hr_bpm",
-                "infraslow_phase_rad",
-                "ulf_phase_rad",
-            ],
-        )
-        .sort_values(["recording_id", "t_start_s"])
-        .reset_index(drop=True)
+    ts = pd.read_csv(
+        csv_path,
+        usecols=[
+            "subject_id",
+            "recording_id",
+            "t_start_s",
+            "stage_code",
+            "has_spindle",
+            "sigma_power_uv2",
+            "hr_bpm",
+            "infraslow_phase_rad",
+            "ulf_phase_rad",
+        ],
     )
-
-    is_n2 = ts["stage_code"] == STAGE
-    ts["bout_id"] = (
-        is_n2.ne(is_n2.shift(1)) | ts["recording_id"].ne(ts["recording_id"].shift(1))
-    ).cumsum()
-
-    n2 = ts.loc[is_n2].copy()
+    n2 = label_n2_bouts(ts, stage_code=STAGE)
 
     n2["dhr_bout"] = n2["hr_bpm"] - n2.groupby("bout_id")["hr_bpm"].transform("mean")
     n2["dhr_rec"] = n2["hr_bpm"] - n2.groupby("recording_id")["hr_bpm"].transform("mean")
