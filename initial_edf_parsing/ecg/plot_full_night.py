@@ -10,7 +10,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, savefig_with_caption
 from initial_edf_parsing.core.reading_working import (
     BED_WAKE_CSV,
     load_bed_wake_windows,
@@ -91,7 +90,8 @@ def main() -> None:
     ax_hrv.legend(h1 + h2, l1 + l2, loc="upper right", fontsize=8.5, ncol=2)
 
     fig.subplots_adjust(left=0.07, right=0.92, top=0.93, bottom=0.075)
-    savefig_with_caption(fig, OUT_PATH, *PLOT_CAPTIONS["ecg_spindle_full_night"], dpi=150)
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(OUT_PATH, dpi=150)
     print(f"Saved {OUT_PATH}")
     if "--show" in sys.argv:
         plt.show()

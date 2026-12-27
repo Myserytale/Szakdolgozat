@@ -16,7 +16,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.signal.windows import gaussian
 
-from initial_edf_parsing.core.plot_caption import INFRASLOW_FIG_DIR, PLOT_CAPTIONS, savefig_with_caption
+from initial_edf_parsing.core.paths import INFRASLOW_FIG_DIR
 from initial_edf_parsing.core.reading_working import load_recording
 from initial_edf_parsing.infraslow.infraslow import compute_eip, integrated_eip
 from initial_edf_parsing.spindles.export_spindles_csv import export_spindles_for_recording
@@ -126,7 +126,8 @@ def main() -> None:
 
     fig.tight_layout()
     out_path = INFRASLOW_FIG_DIR / "excess_infra_power.png"
-    savefig_with_caption(fig, out_path, *PLOT_CAPTIONS["excess_infra_power"], dpi=150)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
     print(f"Saved {out_path}")
     if "--show" in sys.argv:
         plt.show()

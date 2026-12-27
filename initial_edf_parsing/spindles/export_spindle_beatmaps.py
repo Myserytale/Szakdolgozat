@@ -1,8 +1,10 @@
 """Export per-recording frontal, central, and parietal YASA (11–16 Hz) spindle rasters."""
 
+import argparse
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 import os
 from pathlib import Path
-import argparse
 
 import matplotlib
 import matplotlib.pyplot as plt
@@ -12,15 +14,12 @@ import numpy as np
 
 matplotlib.use("Agg")
 
-from initial_edf_parsing.core.batch import iter_parallel
-
 from initial_edf_parsing.core.paths import (
     DATA_DIR,
     PROJECT_ROOT,
     SPINDLE_BEATMAPS_FIG_DIR as OUTPUT_DIR,
     SPINDLE_BEATMAP_EVENTS_DIR as EVENT_CACHE_DIR,
 )
-from initial_edf_parsing.core.plot_caption import savefig_with_caption
 from initial_edf_parsing.core.reading_working import (
     edf_files,
     get_sleep_window_sec,
@@ -46,13 +45,13 @@ STAGES = (2, 3, 4)
 FREQ_SP = (11, 16)
 F_MIN, F_MAX = 10.75, 16.25
 HIST_BIN_HZ = 0.25
-CAPTION = (
-    "Figure Legend — Frontal, Central, and Parietal YASA (11–16 Hz) Sleep-Spindle Event Rasters",
-    (
-        "Data & Method: Channel-specific YASA detections (11–16 Hz passband, artifact-masked baseline) from Fp1−A2, F3−A2, C3−A2, C4−A1, and P3−A2 during clean N2–N4, shown from Lights-Off to Lights-On. Each detected spindle is plotted at uniform contrast at its midpoint (time, instantaneous frequency) alongside a right-hand 0.25-Hz frequency histogram (shared count scale per recording).",
-        "Interpretation: Removing peak-amplitude color scaling keeps low-amplitude central and parietal detections equally visible. Blue (<13 Hz) and orange (≥13 Hz) markers and the dashed 13-Hz line provide a conventional reference split for comparing frontal slow-spindle shoulders against fast-spindle dominance across scalp regions.",
-    ),
-)
+
+
+@dataclass
+class BeatmapExportResult:
+    edf_name: str
+    out_path: Path
+    counts_summary: str
 
 
 def _collect_recording(edf_path: Path) -> dict:
@@ -211,7 +210,7 @@ def _render_recording(recording: dict) -> Path:
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out_path = OUTPUT_DIR / f"{stem}.png"
-    savefig_with_caption(fig, out_path, *CAPTION, dpi=160)
+    fig.savefig(out_path, dpi=160)
     plt.close(fig)
     return out_path
 
@@ -228,7 +227,7 @@ def _save_event_cache(recording: dict) -> Path:
     return cache_path
 
 
-def _process_edf_worker(edf_path: Path) -> tuple[str, Path, str]:
+def _process_edf_worker(edf_path: Path) -> BeatmapExportResult:
     """Picklable worker wrapper to collect, cache, and render one EDF raster."""
     recording = _collect_recording(edf_path)
     _save_event_cache(recording)
@@ -237,7 +236,11 @@ def _process_edf_worker(edf_path: Path) -> tuple[str, Path, str]:
         f"{channel}={len(recording['events'][channel]['time_h'])}"
         for channel in CHANNELS
     )
-    return edf_path.name, out_path, counts
+    return BeatmapExportResult(
+        edf_name=edf_path.name,
+        out_path=out_path,
+        counts_summary=counts,
+    )
 
 
 def main() -> None:
@@ -264,15 +267,18 @@ def main() -> None:
         parser.error(f"EDF file(s) not found: {', '.join(map(str, missing_edfs))}")
 
     n_workers = max(1, int(args.workers))
-    if n_workers > 1 and len(selected_edfs) > 1:
+    if n_workers <= 1 or len(selected_edfs) <= 1:
+        results = [_process_edf_worker(edf_path) for edf_path in selected_edfs]
+    else:
         print(
             f"Exporting {len(selected_edfs)} YASA (11–16 Hz) spindle rasters "
             f"across {n_workers} workers..."
         )
-    for _, out_path, counts in iter_parallel(
-        _process_edf_worker, selected_edfs, workers=n_workers
-    ):
-        print(f"Saved {out_path.relative_to(PROJECT_ROOT)} ({counts})")
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            results = list(pool.map(_process_edf_worker, selected_edfs))
+
+    for res in results:
+        print(f"Saved {res.out_path.relative_to(PROJECT_ROOT)} ({res.counts_summary})")
 
 
 if __name__ == "__main__":

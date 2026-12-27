@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+import os
 from pathlib import Path
 import sys
 
 import numpy as np
 
-from initial_edf_parsing.core.batch import run_parallel
-
 from initial_edf_parsing.core.constants import FAST_COLOR, SLOW_COLOR
-from initial_edf_parsing.core.paths import DATA_DIR, PROJECT_ROOT
+from initial_edf_parsing.core.paths import COUPLING_FIG_DIR, DATA_DIR, PROJECT_ROOT
 from initial_edf_parsing.core.reading_working import edf_files, load_recording
 from initial_edf_parsing.core.signals import (
     hilbert_envelope as _hilbert_envelope,
@@ -23,7 +24,17 @@ FAST_BAND = (13.0, 16.0)
 SLOW_BAND = (11.0, 13.0)
 
 
-def process_recording(task: tuple[str, str, tuple[int, ...]]) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+@dataclass(frozen=True)
+class RecordingSWCoupling:
+    """Mean slow-wave ERP and sigma envelope % change for one recording."""
+
+    n_slow_waves: int
+    erp_mean: np.ndarray
+    fast_sigma_pct: np.ndarray
+    slow_sigma_pct: np.ndarray
+
+
+def process_recording(task: tuple[str, str, tuple[int, ...]]) -> RecordingSWCoupling:
     """Extracts mean SW ERP and % change fast/slow sigma envelopes for one EDF."""
     edf_name, channel, stages = task
     signal, fs, hyp, art, art_idx = load_recording(edf_name, channel)
@@ -58,14 +69,24 @@ def process_recording(task: tuple[str, str, tuple[int, ...]]) -> tuple[int, np.n
 
     if n_sw == 0:
         nan_arr = np.full(win_len, np.nan)
-        return 0, nan_arr, nan_arr, nan_arr
+        return RecordingSWCoupling(
+            n_slow_waves=0,
+            erp_mean=nan_arr,
+            fast_sigma_pct=nan_arr,
+            slow_sigma_pct=nan_arr,
+        )
 
     erp_mean = erp_sum / n_sw
     fast_mean = fast_sum / n_sw
     slow_mean = slow_sum / n_sw
     fast_pct = (fast_mean - fast_mean.mean()) / fast_mean.mean() * 100.0
     slow_pct = (slow_mean - slow_mean.mean()) / slow_mean.mean() * 100.0
-    return n_sw, erp_mean, fast_pct, slow_pct
+    return RecordingSWCoupling(
+        n_slow_waves=n_sw,
+        erp_mean=erp_mean,
+        fast_sigma_pct=fast_pct,
+        slow_sigma_pct=slow_pct,
+    )
 
 
 def _mean_sem(arrs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -80,25 +101,23 @@ if __name__ == "__main__" and "--show" not in sys.argv:
 
 import matplotlib.pyplot as plt
 
-from initial_edf_parsing.core.plot_caption import (
-    COUPLING_FIG_DIR,
-    PLOT_CAPTIONS,
-    savefig_with_caption,
-)
-
 
 def plot_coupling(channel: str = "C3", stages: tuple[int, ...] = (2, 3, 4), show: bool = False) -> Path:
     if not edf_files:
         raise FileNotFoundError("No .edf files found in Guildford/.")
 
     tasks = [(p.name, channel, stages) for p in edf_files]
-    results = run_parallel(process_recording, tasks, default_cap=6)
+    n_workers = min(6, os.cpu_count() or 1, len(tasks))
+    if n_workers > 1:
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            results = list(pool.map(process_recording, tasks))
+    else:
+        results = [process_recording(t) for t in tasks]
 
-    counts = [r[0] for r in results]
-    total_sw = sum(counts)
-    erp_mean, erp_sem = _mean_sem(np.stack([r[1] for r in results]))
-    fast_mean, fast_sem = _mean_sem(np.stack([r[2] for r in results]))
-    slow_mean, slow_sem = _mean_sem(np.stack([r[3] for r in results]))
+    total_sw = sum(r.n_slow_waves for r in results)
+    erp_mean, erp_sem = _mean_sem(np.stack([r.erp_mean for r in results]))
+    fast_mean, fast_sem = _mean_sem(np.stack([r.fast_sigma_pct for r in results]))
+    slow_mean, slow_sem = _mean_sem(np.stack([r.slow_sigma_pct for r in results]))
 
     fs = int(round((len(erp_mean) - 1) / (2 * HALF_SEC)))
     t = np.linspace(-HALF_SEC, HALF_SEC, len(erp_mean))
@@ -142,8 +161,8 @@ def plot_coupling(channel: str = "C3", stages: tuple[int, ...] = (2, 3, 4), show
 
     fig.subplots_adjust(left=0.10, right=0.97, top=0.92, bottom=0.11)
     out_path = COUPLING_FIG_DIR / f"sw_spindle_coupling_{channel.lower()}.png"
-    title, lines = PLOT_CAPTIONS["sw_spindle_coupling"]
-    savefig_with_caption(fig, out_path, title, lines, dpi=150)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
     if show:
         plt.show()
     plt.close(fig)

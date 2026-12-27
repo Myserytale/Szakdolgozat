@@ -29,32 +29,27 @@ def make_binary_signal(
     return binary
 
 
-def contiguous_segments(mask: np.ndarray, min_len: int) -> list[tuple[int, int]]:
-    """Returns (start, end) index pairs of True-runs in `mask` that are at least `min_len` long."""
-    return contiguous_runs(mask, min_len=min_len)
-
-
 def shuffle_train(binary: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     """Surrogate: randomly reorders spindle durations and the gaps between them.
 
     Keeps the number of spindles, their durations and the gap lengths,
     but destroys their order in time.
     """
-    diff = np.diff(np.concatenate(([0], binary, [0])))
-    s = np.where(diff == 1)[0]
-    e = np.where(diff == -1)[0]
-    if len(s) <= 1:
+    transitions = np.diff(np.concatenate(([0], binary, [0])))
+    spindle_starts = np.where(transitions == 1)[0]
+    spindle_ends = np.where(transitions == -1)[0]
+    if len(spindle_starts) <= 1:
         return binary.copy()
 
-    spindle_durs = rng.permutation(e - s)
-    gap_durs = rng.permutation(s[1:] - e[:-1])
+    spindle_durations = rng.permutation(spindle_ends - spindle_starts)
+    gap_durations = rng.permutation(spindle_starts[1:] - spindle_ends[:-1])
 
-    pieces = [np.zeros(s[0], dtype=np.float32)]  # leading silence stays in place
-    for i, dur in enumerate(spindle_durs):
+    pieces = [np.zeros(spindle_starts[0], dtype=np.float32)]  # leading silence stays in place
+    for idx, dur in enumerate(spindle_durations):
         pieces.append(np.ones(dur, dtype=np.float32))
-        if i < len(gap_durs):
-            pieces.append(np.zeros(gap_durs[i], dtype=np.float32))
-    pieces.append(np.zeros(len(binary) - e[-1], dtype=np.float32))  # trailing silence
+        if idx < len(gap_durations):
+            pieces.append(np.zeros(gap_durations[idx], dtype=np.float32))
+    pieces.append(np.zeros(len(binary) - spindle_ends[-1], dtype=np.float32))  # trailing silence
     return np.concatenate(pieces)
 
 
@@ -103,19 +98,22 @@ def compute_eip(
         )
 
     orig_psds, perm_psds, segments = [], [], []
-    for s, e in contiguous_segments(mask_down, nperseg):
-        seg = binary[s:e]
+    freqs = None
+    for span in contiguous_runs(mask_down, min_len=nperseg):
+        seg = binary[span.start : span.end]
         if seg.sum() == 0:  # no spindles -> nothing to analyse
             continue
-        f, p_orig = psd(seg)
-        p_perm = np.mean(
-            [psd(shuffle_train(seg, rng))[1] for _ in range(n_shuffles)], axis=0
-        )
+        freqs, p_orig = psd(seg)
+        surrogate_psds = []
+        for _ in range(n_shuffles):
+            _, p_surr = psd(shuffle_train(seg, rng))
+            surrogate_psds.append(p_surr)
+        p_perm = np.mean(surrogate_psds, axis=0)
         orig_psds.append(p_orig)
         perm_psds.append(p_perm)
         segments.append(seg)
 
-    if not segments:
+    if not segments or freqs is None:
         raise ValueError(
             f"No clean segment of at least {window_sec} s contains spindles."
         )
@@ -123,7 +121,7 @@ def compute_eip(
     psd_orig = np.mean(orig_psds, axis=0)
     psd_perm = np.mean(perm_psds, axis=0)
     return {
-        "f": f,
+        "f": freqs,
         "psd_orig": psd_orig,
         "psd_perm": psd_perm,
         "eip": psd_orig / psd_perm - 1.0,

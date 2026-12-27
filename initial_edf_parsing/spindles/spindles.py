@@ -82,20 +82,20 @@ def detect_custom_spindles_bridged(
 
     if max_dip_samples > 0:
         merged_segments: list[tuple[int, int]] = []
-        for s, e in raw_segments:
+        for span in raw_segments:
             if merged_segments:
                 prev_s, prev_e = merged_segments[-1]
-                if (s - prev_e) <= max_dip_samples and np.all(detect_mask[prev_e:s]):
+                if (span.start - prev_e) <= max_dip_samples and np.all(detect_mask[prev_e : span.start]):
                     combined_peak = max(
                         float(np.max(envelope[prev_s:prev_e])),
-                        float(np.max(envelope[s:e])),
+                        float(np.max(envelope[span.start : span.end])),
                     )
                     if combined_peak >= high_thresh:
-                        merged_segments[-1] = (prev_s, e)
+                        merged_segments[-1] = (prev_s, span.end)
                         continue
-            merged_segments.append((s, e))
+            merged_segments.append((span.start, span.end))
     else:
-        merged_segments = raw_segments
+        merged_segments = [(span.start, span.end) for span in raw_segments]
 
     if compute_spectral:
         nfft = 4 * fs
@@ -213,20 +213,6 @@ def detect_yasa_spindles_multichannel(
         )
         for ch in signals
     }
-
-
-def detect_all_spindles(
-    signal: np.ndarray,
-    fs: int,
-    hypnogram: np.ndarray,
-    artefacts: np.ndarray,
-    art_idx: int,
-) -> tuple[list[dict], list[dict]]:
-    """Runs both Custom and YASA detectors on clean N2 sleep."""
-    is_n2 = (hypnogram == 2) & (artefacts[:, art_idx] == 0)
-    custom = detect_custom_spindles(signal, fs, is_n2)
-    yasa_sp = detect_yasa_spindles(signal, fs, hypnogram, artefacts, art_idx)
-    return custom, yasa_sp
 
 
 def create_spindle_mask(

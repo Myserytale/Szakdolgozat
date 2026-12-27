@@ -35,6 +35,8 @@ Directory structure
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import warnings
@@ -43,8 +45,6 @@ import neurokit2 as nk
 import numpy as np
 import pandas as pd
 from scipy.signal import butter, filtfilt, find_peaks, iirnotch
-
-from initial_edf_parsing.core.batch import iter_parallel, resolve_edf_names
 
 from initial_edf_parsing.core.constants import ECG_CHANNEL, STAGE_NAMES
 from initial_edf_parsing.core.paths import (
@@ -232,6 +232,361 @@ def _map_dwt_points_to_beats(
     return out
 
 
+@dataclass(frozen=True)
+class _QRSBounds:
+    q_idx: int
+    q_dur_ms: float
+    qrs_on: int
+    s_idx: int
+    j_idx: int
+    qrs_dur_ms: float
+
+
+@dataclass(frozen=True)
+class _PWaveResult:
+    p_on: int
+    p_pk: int
+    p_off: int
+    p_dur_ms: float
+    pr_interval_ms: float
+    pr_seg_ms: float
+
+
+@dataclass(frozen=True)
+class _TWaveResult:
+    t_on: int
+    t_pk: int
+    t_off: int
+
+
+@dataclass(frozen=True)
+class ExportSummary:
+    """Result summary for one exported ECG morphology CSV."""
+
+    edf_name: str
+    out_csv: Path
+    n_beats: int
+    polarity: float
+
+
+def _find_qrs_bounds(
+    sig_dia: np.ndarray,
+    dy: np.ndarray,
+    r: int,
+    p_off_nk_val: float,
+    fs_f: float,
+) -> _QRSBounds | None:
+    """Locate slope-bounded Q-wave, QRS onset, S-peak, and J-point around R-peak `r`."""
+    ms_to_samp = lambda ms: int(round(ms * fs_f / 1000.0))
+    n_samples = len(sig_dia)
+    s_8ms = ms_to_samp(8.0)
+    s_35ms = ms_to_samp(35.0)
+    s_45ms = ms_to_samp(45.0)
+    s_50ms = ms_to_samp(50.0)
+    s_55ms = ms_to_samp(55.0)
+    s_65ms = ms_to_samp(65.0)
+    s_85ms = ms_to_samp(85.0)
+    s_95ms = ms_to_samp(95.0)
+
+    u_lo = max(0, r - s_35ms)
+    up_slice = dy[u_lo : r + 1]
+    max_up = float(np.max(up_slice)) if up_slice.size else 0.0
+    if max_up <= 0.0:
+        return None
+
+    peak_up_idx = u_lo + int(np.argmax(up_slice))
+    back_lim = max(0, r - s_65ms)
+    r_foot = peak_up_idx
+    while r_foot > back_lim and dy[r_foot] > 0.08 * max_up:
+        r_foot -= 1
+
+    pre_lo = max(0, r - s_85ms)
+    pre_hi = max(pre_lo + 1, r - s_50ms)
+    pre_base = float(np.median(sig_dia[pre_lo:pre_hi]))
+    r_height = float(sig_dia[r] - pre_base)
+    if r_height < 0.015:
+        return None
+
+    q_lo = max(1, r - s_55ms)
+    q_hi = min(r - s_8ms, r_foot + 3)
+    q_idx = -1
+    q_dur_val = np.nan
+    qrs_on = r_foot
+
+    if q_hi > q_lo + 1:
+        q_seg = sig_dia[q_lo : q_hi + 1]
+        local_min = q_lo + int(np.argmin(q_seg))
+        q_depth = pre_base - float(sig_dia[local_min])
+        is_local_trough = (
+            q_lo < local_min < q_hi
+            and sig_dia[local_min] <= sig_dia[local_min - 1]
+            and sig_dia[local_min] <= sig_dia[local_min + 1]
+        )
+        if is_local_trough and q_depth >= max(0.005, 0.025 * r_height):
+            p_off_bound = (
+                int(round(p_off_nk_val))
+                if np.isfinite(p_off_nk_val) and p_off_nk_val < local_min
+                else 0
+            )
+            q_back_lim = max(0, max(r - s_65ms, p_off_bound))
+            q_on = local_min - 1
+            while q_on > q_back_lim and dy[q_on] <= 0.0:
+                q_on -= 1
+            if q_on < local_min - 1:
+                q_dn = -dy[q_on : local_min + 1]
+                max_q_dn = float(np.max(q_dn))
+                if max_q_dn > 0.0:
+                    pk_dn = q_on + int(np.argmax(q_dn))
+                    k_on = pk_dn
+                    while k_on > q_on and (-dy[k_on]) > 0.10 * max_q_dn:
+                        k_on -= 1
+                    q_on = k_on
+            q_end = local_min
+            while q_end < r and sig_dia[q_end] < pre_base:
+                q_end += 1
+            q_dur = (q_end - q_on) / fs_f * 1000.0
+            if 8.0 <= q_dur <= 65.0:
+                q_idx = local_min
+                qrs_on = q_on
+                q_dur_val = q_dur
+
+    s_lo = r + s_8ms
+    s_hi = min(n_samples - 2, r + s_65ms)
+    if s_hi <= s_lo:
+        return None
+    s_idx = s_lo + int(np.argmin(sig_dia[s_lo : s_hi + 1]))
+
+    j_hi = min(n_samples - 2, min(s_idx + s_55ms, r + s_95ms))
+    s_up_hi = min(j_hi, s_idx + s_45ms)
+    if s_up_hi <= s_idx + 1:
+        return None
+    s_up_slopes = dy[s_idx : s_up_hi + 1]
+    max_s_up = float(np.max(s_up_slopes))
+    if max_s_up <= 0.0:
+        return None
+    pk_s_up = s_idx + int(np.argmax(s_up_slopes))
+    j_idx = pk_s_up
+    while j_idx < j_hi and dy[j_idx] > 0.10 * max_s_up:
+        j_idx += 1
+
+    qrs_dur = (j_idx - qrs_on) / fs_f * 1000.0
+    if not (40.0 <= qrs_dur <= 180.0):
+        return None
+    return _QRSBounds(
+        q_idx=q_idx,
+        q_dur_ms=q_dur_val,
+        qrs_on=qrs_on,
+        s_idx=s_idx,
+        j_idx=j_idx,
+        qrs_dur_ms=qrs_dur,
+    )
+
+
+def _find_p_wave(
+    sig_sm: np.ndarray,
+    p_on_nk_val: float,
+    p_pk_nk_val: float,
+    p_off_nk_val: float,
+    qrs_on: int,
+    fs_f: float,
+) -> _PWaveResult | None:
+    """Validate NeuroKit2 DWT P-wave boundaries and refine P peak on smoothed ECG."""
+    if not (np.isfinite(p_on_nk_val) and np.isfinite(p_pk_nk_val) and np.isfinite(p_off_nk_val)):
+        return None
+    p_on_i = int(round(p_on_nk_val))
+    p_pk_i = int(round(p_pk_nk_val))
+    p_off_i = int(round(p_off_nk_val))
+    n_samples = len(sig_sm)
+    s_15ms = int(round(15.0 * fs_f / 1000.0))
+
+    if p_on_i < 0 or p_off_i >= n_samples:
+        return None
+    if qrs_on < p_off_i <= qrs_on + s_15ms:
+        p_off_i = qrs_on
+    pl = max(p_on_i, p_pk_i - s_15ms)
+    ph = min(p_off_i, p_pk_i + s_15ms)
+    if ph > pl:
+        p_pk_i = pl + int(np.argmax(sig_sm[pl : ph + 1]))
+
+    p_dur = (p_off_i - p_on_i) / fs_f * 1000.0
+    pr_int = (qrs_on - p_on_i) / fs_f * 1000.0
+    pr_seg = (qrs_on - p_off_i) / fs_f * 1000.0
+    if not (
+        p_on_i < p_pk_i < p_off_i <= qrs_on
+        and 30.0 <= p_dur <= 180.0
+        and 65.0 <= pr_int <= 320.0
+        and 0.0 <= pr_seg <= 180.0
+    ):
+        return None
+    return _PWaveResult(
+        p_on=p_on_i,
+        p_pk=p_pk_i,
+        p_off=p_off_i,
+        p_dur_ms=p_dur,
+        pr_interval_ms=pr_int,
+        pr_seg_ms=pr_seg,
+    )
+
+
+def _find_t_wave(
+    sig_sm: np.ndarray,
+    dy_sm: np.ndarray,
+    t_on_nk_val: float,
+    t_pk_nk_val: float,
+    t_off_nk_val: float,
+    r: int,
+    j_idx: int,
+    qrs_on: int,
+    next_r: int | None,
+    fs_f: float,
+) -> _TWaveResult | None:
+    """Validate DWT T-wave boundaries with 15 Hz smoothed-signal fallback."""
+    ms_to_samp = lambda ms: int(round(ms * fs_f / 1000.0))
+    n_samples = len(sig_sm)
+    s_15ms = ms_to_samp(15.0)
+    s_20ms = ms_to_samp(20.0)
+    s_40ms = ms_to_samp(40.0)
+    s_60ms = ms_to_samp(60.0)
+    s_80ms = ms_to_samp(80.0)
+    s_150ms = ms_to_samp(150.0)
+    s_180ms = ms_to_samp(180.0)
+    s_200ms = ms_to_samp(200.0)
+    s_450ms = ms_to_samp(450.0)
+
+    if np.isfinite(t_on_nk_val) and np.isfinite(t_pk_nk_val) and np.isfinite(t_off_nk_val):
+        cand_on = int(round(t_on_nk_val))
+        cand_pk = int(round(t_pk_nk_val))
+        cand_off = int(round(t_off_nk_val))
+        if cand_on >= 0 and cand_off < n_samples:
+            if j_idx - s_15ms <= cand_on < j_idx:
+                cand_on = j_idx
+            tl = max(cand_on, cand_pk - s_20ms)
+            th = min(cand_off, cand_pk + s_20ms)
+            if th > tl:
+                cand_pk = tl + int(np.argmax(sig_sm[tl : th + 1]))
+            st_dur = (cand_on - j_idx) / fs_f * 1000.0
+            t_dur = (cand_off - cand_on) / fs_f * 1000.0
+            qt = (cand_off - qrs_on) / fs_f * 1000.0
+            if (
+                j_idx <= cand_on < cand_pk < cand_off
+                and cand_pk >= r + s_150ms
+                and 0.0 <= st_dur <= 250.0
+                and 80.0 <= t_dur <= 320.0
+                and 220.0 <= qt <= 620.0
+            ):
+                return _TWaveResult(t_on=cand_on, t_pk=cand_pk, t_off=cand_off)
+
+    next_r_lim = (next_r - s_180ms) if next_r is not None else (n_samples - 2)
+    t_srch_lo = max(j_idx + s_80ms, r + s_150ms)
+    t_srch_hi = min(r + s_450ms, next_r_lim, n_samples - s_60ms)
+    if t_srch_hi <= t_srch_lo + s_40ms:
+        return None
+
+    cand_pk = t_srch_lo + int(np.argmax(sig_sm[t_srch_lo:t_srch_hi]))
+    dn_hi = min(cand_pk + s_200ms, next_r_lim + s_60ms, n_samples - 2)
+    if dn_hi <= cand_pk + s_40ms:
+        return None
+
+    dn_slopes = -dy_sm[cand_pk:dn_hi]
+    max_dn = float(np.max(dn_slopes))
+    t_drop = float(sig_sm[cand_pk] - np.min(sig_sm[cand_pk:dn_hi]))
+    if max_dn <= 0.0 or t_drop < 0.020:
+        return None
+
+    cand_off = cand_pk + int(np.argmax(dn_slopes))
+    while cand_off < dn_hi - 1 and (-dy_sm[cand_off]) > 0.12 * max_dn:
+        cand_off += 1
+
+    up_lo = j_idx + s_20ms
+    up_hi = cand_pk - s_20ms
+    if up_hi <= up_lo:
+        return None
+
+    up_slopes = dy_sm[up_lo:cand_pk]
+    max_t_up = float(np.max(up_slopes))
+    if max_t_up > 0.0:
+        cand_on = up_lo + int(np.argmax(up_slopes))
+        while cand_on > up_lo and dy_sm[cand_on] > 0.15 * max_t_up:
+            cand_on -= 1
+    else:
+        cand_on = up_lo + int(np.argmin(sig_sm[up_lo:up_hi]))
+
+    st_dur = (cand_on - j_idx) / fs_f * 1000.0
+    t_dur = (cand_off - cand_on) / fs_f * 1000.0
+    qt = (cand_off - qrs_on) / fs_f * 1000.0
+    if (
+        j_idx <= cand_on < cand_pk < cand_off
+        and 0.0 <= st_dur <= 250.0
+        and 80.0 <= t_dur <= 320.0
+        and 220.0 <= qt <= 620.0
+    ):
+        return _TWaveResult(t_on=cand_on, t_pk=cand_pk, t_off=cand_off)
+    return None
+
+
+def _find_tp_and_u(
+    sig_dia: np.ndarray,
+    sig_sm: np.ndarray,
+    rpeaks: np.ndarray,
+    valid_t_off: np.ndarray,
+    valid_p_on: np.ndarray,
+    T_mV: np.ndarray,
+    fs_f: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract TP segment and post-T U-wave amplitudes/durations across consecutive beats."""
+    ms_to_samp = lambda ms: int(round(ms * fs_f / 1000.0))
+    n_beats = len(rpeaks)
+    TP_mV = np.full(n_beats, np.nan, dtype=np.float64)
+    TP_dur_ms = np.full(n_beats, np.nan, dtype=np.float64)
+    U_mV = np.full(n_beats, np.nan, dtype=np.float64)
+    U_dur_ms = np.full(n_beats, np.nan, dtype=np.float64)
+
+    s_15ms, s_20ms, s_35ms = ms_to_samp(15.0), ms_to_samp(20.0), ms_to_samp(35.0)
+    s_80ms, s_220ms, s_280ms = ms_to_samp(80.0), ms_to_samp(220.0), ms_to_samp(280.0)
+
+    for i in range(n_beats - 1):
+        t_off_i = int(valid_t_off[i])
+        next_p_on = int(valid_p_on[i + 1])
+        if t_off_i < 0 or next_p_on < 0:
+            continue
+        rr_next = (rpeaks[i + 1] - rpeaks[i]) / fs_f * 1000.0
+        if not (300.0 <= rr_next <= 2000.0):
+            continue
+        if next_p_on < t_off_i or next_p_on >= rpeaks[i + 1]:
+            continue
+
+        TP_dur_ms[i] = (next_p_on - t_off_i) / fs_f * 1000.0
+        span = next_p_on - t_off_i
+        if span >= 4:
+            pad = int(0.2 * span)
+            TP_mV[i] = float(
+                np.median(sig_dia[t_off_i + pad : max(t_off_i + pad + 1, next_p_on - pad)])
+            )
+
+        u_lo = t_off_i + s_20ms
+        u_hi = min(t_off_i + s_280ms, next_p_on - s_15ms)
+        if u_hi - u_lo >= s_80ms:
+            u_win = sig_sm[u_lo:u_hi]
+            t_ref = max(abs(T_mV[i]) if np.isfinite(T_mV[i]) else 0.05, 0.03)
+            pks, props = find_peaks(
+                u_win,
+                prominence=(max(0.015, 0.08 * t_ref), 0.60 * t_ref),
+                width=(s_35ms, s_220ms),
+            )
+            if pks.size > 0:
+                best_k = int(np.argmax(props["prominences"]))
+                u_pk = u_lo + int(pks[best_k])
+                u_on = u_lo + int(props["left_bases"][best_k])
+                u_off = u_lo + int(props["right_bases"][best_k])
+                u_dur = (u_off - u_on) / fs_f * 1000.0
+                if 40.0 <= u_dur <= 260.0:
+                    U_dur_ms[i] = u_dur
+                    u_base = 0.5 * (float(sig_sm[u_on]) + float(sig_sm[u_off]))
+                    U_mV[i] = float(sig_sm[u_pk] - u_base)
+
+    return TP_mV, TP_dur_ms, U_mV, U_dur_ms
+
+
 def extract_ecg_morphology(
     ecg_raw: np.ndarray,
     fs: int,
@@ -372,31 +727,12 @@ def extract_ecg_morphology(
     U_dur_ms = np.full(n_beats, np.nan, dtype=np.float64)
     TP_dur_ms = np.full(n_beats, np.nan, dtype=np.float64)
 
-    # Pre-convert frequently used sample offsets
-    s_8ms = ms_to_samp(8.0)
     s_12ms = ms_to_samp(12.0)
-    s_15ms = ms_to_samp(15.0)
-    s_20ms = ms_to_samp(20.0)
     s_25ms = ms_to_samp(25.0)
-    s_35ms = ms_to_samp(35.0)
-    s_40ms = ms_to_samp(40.0)
-    s_45ms = ms_to_samp(45.0)
-    s_50ms = ms_to_samp(50.0)
-    s_55ms = ms_to_samp(55.0)
     s_60ms = ms_to_samp(60.0)
-    s_65ms = ms_to_samp(65.0)
-    s_80ms = ms_to_samp(80.0)
     s_85ms = ms_to_samp(85.0)
     s_95ms = ms_to_samp(95.0)
-    s_120ms = ms_to_samp(120.0)
-    s_150ms = ms_to_samp(150.0)
-    s_180ms = ms_to_samp(180.0)
-    s_200ms = ms_to_samp(200.0)
-    s_220ms = ms_to_samp(220.0)
-    s_280ms = ms_to_samp(280.0)
-    s_450ms = ms_to_samp(450.0)
 
-    # Store validated per-beat P_onset and T_offset so TP & U can link cleanly across consecutive beats
     valid_p_on = np.full(n_beats, -1, dtype=np.int64)
     valid_t_off = np.full(n_beats, -1, dtype=np.int64)
 
@@ -405,304 +741,72 @@ def extract_ecg_morphology(
         if r < s_85ms or r + s_95ms >= n_samples:
             continue
 
-        # 1. QRS onset & Q wave (slope-bounded around R upstroke)
-        u_lo = max(0, r - s_35ms)
-        up_slice = dy[u_lo : r + 1]
-        max_up = float(np.max(up_slice)) if up_slice.size else 0.0
-        if max_up <= 0.0:
+        qrs = _find_qrs_bounds(sig_dia, dy, r, p_off_nk[i], fs_f)
+        if qrs is None:
             continue
+        QRS_dur_ms[i] = qrs.qrs_dur_ms
+        if qrs.q_idx >= 0:
+            Q_dur_ms[i] = qrs.q_dur_ms
 
-        peak_up_idx = u_lo + int(np.argmax(up_slice))
-        back_lim = max(0, r - s_65ms)
-        r_foot = peak_up_idx
-        while r_foot > back_lim and dy[r_foot] > 0.08 * max_up:
-            r_foot -= 1
+        p_wave = _find_p_wave(sig_sm, p_on_nk[i], p_pk_nk[i], p_off_nk[i], qrs.qrs_on, fs_f)
+        if p_wave is not None:
+            valid_p_on[i] = p_wave.p_on
+            P_dur_ms[i] = p_wave.p_dur_ms
+            PR_interval_ms[i] = p_wave.pr_interval_ms
+            PR_seg_ms[i] = p_wave.pr_seg_ms
 
-        pre_lo = max(0, r - s_85ms)
-        pre_hi = max(pre_lo + 1, r - s_50ms)
-        pre_base = float(np.median(sig_dia[pre_lo:pre_hi]))
-        r_height = float(sig_dia[r] - pre_base)
-        if r_height < 0.015:
-            # Flatline or severe signal dropout; keep R_peak_s and RR_ms only
-            continue
-
-        q_lo = max(1, r - s_55ms)
-        q_hi = min(r - s_8ms, r_foot + 3)
-        q_idx = -1
-        q_dur_val = np.nan
-        qrs_on = r_foot
-
-        if q_hi > q_lo + 1:
-            q_seg = sig_dia[q_lo : q_hi + 1]
-            local_min = q_lo + int(np.argmin(q_seg))
-            q_depth = pre_base - float(sig_dia[local_min])
-            is_local_trough = (
-                local_min > q_lo
-                and local_min < q_hi
-                and sig_dia[local_min] <= sig_dia[local_min - 1]
-                and sig_dia[local_min] <= sig_dia[local_min + 1]
-            )
-            if is_local_trough and q_depth >= max(0.005, 0.025 * r_height):
-                # Walk continuously backward strictly along the Q downstroke (dy <= 0)
-                # so QRS_onset never jumps across the PR segment into the P-wave downstroke.
-                p_off_bound = (
-                    int(round(p_off_nk[i]))
-                    if np.isfinite(p_off_nk[i]) and p_off_nk[i] < local_min
-                    else 0
-                )
-                q_back_lim = max(0, max(r - s_65ms, p_off_bound))
-                q_on = local_min - 1
-                while q_on > q_back_lim and dy[q_on] <= 0.0:
-                    q_on -= 1
-                # Tighten onset to where downward slope exceeds 10% of Q's own max downstroke
-                if q_on < local_min - 1:
-                    q_dn = -dy[q_on : local_min + 1]
-                    max_q_dn = float(np.max(q_dn))
-                    if max_q_dn > 0.0:
-                        pk_dn = q_on + int(np.argmax(q_dn))
-                        k_on = pk_dn
-                        while k_on > q_on and (-dy[k_on]) > 0.10 * max_q_dn:
-                            k_on -= 1
-                        q_on = k_on
-                q_end = local_min
-                while q_end < r and sig_dia[q_end] < pre_base:
-                    q_end += 1
-                q_dur = (q_end - q_on) / fs_f * 1000.0
-                if 8.0 <= q_dur <= 65.0:
-                    q_idx = local_min
-                    qrs_on = q_on
-                    q_dur_val = q_dur
-
-        # 2. S peak & J point (QRS offset)
-        s_lo = r + s_8ms
-        s_hi = min(n_samples - 2, r + s_65ms)
-        if s_hi <= s_lo:
-            continue
-        s_idx = s_lo + int(np.argmin(sig_dia[s_lo : s_hi + 1]))
-
-        j_hi = min(n_samples - 2, min(s_idx + s_55ms, r + s_95ms))
-        s_up_hi = min(j_hi, s_idx + s_45ms)
-        if s_up_hi <= s_idx + 1:
-            continue
-        s_up_slopes = dy[s_idx : s_up_hi + 1]
-        max_s_up = float(np.max(s_up_slopes))
-        if max_s_up <= 0.0:
-            continue
-        pk_s_up = s_idx + int(np.argmax(s_up_slopes))
-        j_idx = pk_s_up
-        while j_idx < j_hi and dy[j_idx] > 0.10 * max_s_up:
-            j_idx += 1
-
-        qrs_dur = (j_idx - qrs_on) / fs_f * 1000.0
-        if not (40.0 <= qrs_dur <= 180.0):
-            continue
-        QRS_dur_ms[i] = qrs_dur
-        if q_idx >= 0:
-            Q_dur_ms[i] = q_dur_val
-
-        # 3. Validate P wave from NeuroKit2 DWT
-        p_ok = False
-        p_on_i = p_pk_i = p_off_i = -1
-        if (
-            np.isfinite(p_on_nk[i])
-            and np.isfinite(p_pk_nk[i])
-            and np.isfinite(p_off_nk[i])
-        ):
-            p_on_i = int(round(p_on_nk[i]))
-            p_pk_i = int(round(p_pk_nk[i]))
-            p_off_i = int(round(p_off_nk[i]))
-            if p_on_i >= 0 and p_off_i < n_samples:
-                if p_off_i > qrs_on and p_off_i <= qrs_on + s_15ms:
-                    p_off_i = qrs_on
-                pl = max(p_on_i, p_pk_i - s_15ms)
-                ph = min(p_off_i, p_pk_i + s_15ms)
-                if ph > pl:
-                    p_pk_i = pl + int(np.argmax(sig_sm[pl : ph + 1]))
-                p_dur = (p_off_i - p_on_i) / fs_f * 1000.0
-                pr_int = (qrs_on - p_on_i) / fs_f * 1000.0
-                pr_seg = (qrs_on - p_off_i) / fs_f * 1000.0
-                if (
-                    p_on_i < p_pk_i < p_off_i <= qrs_on
-                    and 30.0 <= p_dur <= 180.0
-                    and 65.0 <= pr_int <= 320.0
-                    and 0.0 <= pr_seg <= 180.0
-                ):
-                    p_ok = True
-                    valid_p_on[i] = p_on_i
-                    P_dur_ms[i] = p_dur
-                    PR_interval_ms[i] = pr_int
-                    PR_seg_ms[i] = pr_seg
-
-        # 4. Beat isoelectric baseline (PR segment if >= 12 ms, else pre-QRS window)
-        if p_ok and (qrs_on - p_off_i) >= s_12ms:
-            base = float(np.median(sig_dia[p_off_i : qrs_on + 1]))
+        if p_wave is not None and (qrs.qrs_on - p_wave.p_off) >= s_12ms:
+            base = float(np.median(sig_dia[p_wave.p_off : qrs.qrs_on + 1]))
             PR_mV[i] = base
         else:
-            b_lo = max(0, qrs_on - s_25ms)
-            base = float(np.median(sig_dia[b_lo : qrs_on + 1]))
-            if p_ok:
-                PR_mV[i] = float(np.median(sig_dia[p_off_i : qrs_on + 1]))
+            b_lo = max(0, qrs.qrs_on - s_25ms)
+            base = float(np.median(sig_dia[b_lo : qrs.qrs_on + 1]))
+            if p_wave is not None:
+                PR_mV[i] = float(np.median(sig_dia[p_wave.p_off : qrs.qrs_on + 1]))
 
         r_amp = float(sig_dia[r] - base)
-        s_amp = float(sig_dia[s_idx] - base)
+        s_amp = float(sig_dia[qrs.s_idx] - base)
         R_mV[i] = r_amp
         S_mV[i] = s_amp
-        if q_idx >= 0:
-            q_amp = float(sig_dia[q_idx] - base)
+        if qrs.q_idx >= 0:
+            q_amp = float(sig_dia[qrs.q_idx] - base)
             Q_mV[i] = q_amp
             min_qs = min(q_amp, s_amp)
         else:
             min_qs = min(0.0, s_amp)
         QRS_mV[i] = r_amp - min_qs
-        J_mV[i] = float(sig_dia[j_idx] - base)
+        J_mV[i] = float(sig_dia[qrs.j_idx] - base)
 
-        if p_ok:
-            p_base = 0.5 * (float(sig_dia[p_on_i]) + float(sig_dia[p_off_i]))
-            P_mV[i] = float(sig_dia[p_pk_i] - p_base)
+        if p_wave is not None:
+            p_base = 0.5 * (float(sig_dia[p_wave.p_on]) + float(sig_dia[p_wave.p_off]))
+            P_mV[i] = float(sig_dia[p_wave.p_pk] - p_base)
 
-        # 5. Validate ST segment & T wave from NeuroKit2 DWT, with smooth-signal fallback
-        t_valid = False
-        t_on_i = t_pk_i = t_off_i = -1
-        if (
-            np.isfinite(t_on_nk[i])
-            and np.isfinite(t_pk_nk[i])
-            and np.isfinite(t_off_nk[i])
-        ):
-            cand_on = int(round(t_on_nk[i]))
-            cand_pk = int(round(t_pk_nk[i]))
-            cand_off = int(round(t_off_nk[i]))
-            if cand_on >= 0 and cand_off < n_samples:
-                if cand_on < j_idx and cand_on >= j_idx - s_15ms:
-                    cand_on = j_idx
-                tl = max(cand_on, cand_pk - s_20ms)
-                th = min(cand_off, cand_pk + s_20ms)
-                if th > tl:
-                    cand_pk = tl + int(np.argmax(sig_sm[tl : th + 1]))
-
-                st_dur = (cand_on - j_idx) / fs_f * 1000.0
-                t_dur = (cand_off - cand_on) / fs_f * 1000.0
-                qt = (cand_off - qrs_on) / fs_f * 1000.0
-                if (
-                    j_idx <= cand_on < cand_pk < cand_off
-                    and cand_pk >= r + s_150ms
-                    and 0.0 <= st_dur <= 250.0
-                    and 80.0 <= t_dur <= 320.0
-                    and 220.0 <= qt <= 620.0
-                ):
-                    t_valid = True
-                    t_on_i, t_pk_i, t_off_i = cand_on, cand_pk, cand_off
-
-        if not t_valid:
-            # Fallback T-wave detector on 15 Hz smoothed diagnostic ECG when DWT latches
-            # onto an ST-segment shoulder or drops a low-amplitude positional T wave.
-            next_r_lim = (
-                int(rpeaks[i + 1]) - s_180ms
-                if i + 1 < n_beats
-                else n_samples - 2
-            )
-            t_srch_lo = max(j_idx + s_80ms, r + s_150ms)
-            t_srch_hi = min(r + s_450ms, next_r_lim, n_samples - s_60ms)
-            if t_srch_hi > t_srch_lo + s_40ms:
-                cand_pk = t_srch_lo + int(np.argmax(sig_sm[t_srch_lo:t_srch_hi]))
-                # Find T_offset on the downstroke after cand_pk
-                dn_hi = min(cand_pk + s_200ms, next_r_lim + s_60ms, n_samples - 2)
-                if dn_hi > cand_pk + s_40ms:
-                    dn_slopes = -dy_sm[cand_pk:dn_hi]
-                    max_dn = float(np.max(dn_slopes))
-                    t_drop = float(sig_sm[cand_pk] - np.min(sig_sm[cand_pk:dn_hi]))
-                    if max_dn > 0.0 and t_drop >= 0.020:
-                        pk_dn = cand_pk + int(np.argmax(dn_slopes))
-                        cand_off = pk_dn
-                        while cand_off < dn_hi - 1 and (-dy_sm[cand_off]) > 0.12 * max_dn:
-                            cand_off += 1
-                        # Find T_onset before cand_pk (between j_idx and cand_pk - 20ms)
-                        up_lo = j_idx + s_20ms
-                        up_hi = cand_pk - s_20ms
-                        if up_hi > up_lo:
-                            up_slopes = dy_sm[up_lo:cand_pk]
-                            max_t_up = float(np.max(up_slopes))
-                            if max_t_up > 0.0:
-                                pk_up = up_lo + int(np.argmax(up_slopes))
-                                cand_on = pk_up
-                                while cand_on > up_lo and dy_sm[cand_on] > 0.15 * max_t_up:
-                                    cand_on -= 1
-                            else:
-                                cand_on = up_lo + int(np.argmin(sig_sm[up_lo:up_hi]))
-                            st_dur = (cand_on - j_idx) / fs_f * 1000.0
-                            t_dur = (cand_off - cand_on) / fs_f * 1000.0
-                            qt = (cand_off - qrs_on) / fs_f * 1000.0
-                            if (
-                                j_idx <= cand_on < cand_pk < cand_off
-                                and 0.0 <= st_dur <= 250.0
-                                and 80.0 <= t_dur <= 320.0
-                                and 220.0 <= qt <= 620.0
-                            ):
-                                t_valid = True
-                                t_on_i, t_pk_i, t_off_i = cand_on, cand_pk, cand_off
-
-        if t_valid:
-            valid_t_off[i] = t_off_i
-            ST_dur_ms[i] = (t_on_i - j_idx) / fs_f * 1000.0
-            T_dur_ms[i] = (t_off_i - t_on_i) / fs_f * 1000.0
-            qt = (t_off_i - qrs_on) / fs_f * 1000.0
+        next_r = int(rpeaks[i + 1]) if i + 1 < n_beats else None
+        t_wave = _find_t_wave(
+            sig_sm, dy_sm, t_on_nk[i], t_pk_nk[i], t_off_nk[i],
+            r, qrs.j_idx, qrs.qrs_on, next_r, fs_f,
+        )
+        if t_wave is not None:
+            valid_t_off[i] = t_wave.t_off
+            ST_dur_ms[i] = (t_wave.t_on - qrs.j_idx) / fs_f * 1000.0
+            T_dur_ms[i] = (t_wave.t_off - t_wave.t_on) / fs_f * 1000.0
+            qt = (t_wave.t_off - qrs.qrs_on) / fs_f * 1000.0
             QT_ms[i] = qt
             if np.isfinite(RR_ms[i]) and 300.0 <= RR_ms[i] <= 2000.0:
                 qtc = qt / np.sqrt(RR_ms[i] / 1000.0)
                 if 250.0 <= qtc <= 650.0:
                     QTc_ms[i] = qtc
-            T_mV[i] = float(sig_dia[t_pk_i] - base)
-            # ST level at J+60 ms (or midpoint of [J, T_onset] if ST < 60 ms)
-            if (t_on_i - j_idx) >= s_60ms:
-                st_pt = j_idx + s_60ms
-            else:
-                st_pt = (j_idx + t_on_i) // 2
+            T_mV[i] = float(sig_dia[t_wave.t_pk] - base)
+            st_pt = (
+                qrs.j_idx + s_60ms
+                if (t_wave.t_on - qrs.j_idx) >= s_60ms
+                else (qrs.j_idx + t_wave.t_on) // 2
+            )
             ST_mV[i] = float(sig_dia[st_pt] - base)
 
-    # 6. Second pass: TP segment & post-T U wave (linking beat i T_offset -> beat i+1 P_onset)
-    for i in range(n_beats - 1):
-        t_off_i = int(valid_t_off[i])
-        next_p_on = int(valid_p_on[i + 1])
-        if t_off_i < 0 or next_p_on < 0:
-            continue
-        rr_next = (rpeaks[i + 1] - rpeaks[i]) / fs_f * 1000.0
-        if not (300.0 <= rr_next <= 2000.0):
-            continue
-        if next_p_on < t_off_i or next_p_on >= rpeaks[i + 1]:
-            continue
-
-        tp_dur = (next_p_on - t_off_i) / fs_f * 1000.0
-        TP_dur_ms[i] = tp_dur
-
-        span = next_p_on - t_off_i
-        if span >= 4:
-            pad = int(0.2 * span)
-            TP_mV[i] = float(
-                np.median(sig_dia[t_off_i + pad : max(t_off_i + pad + 1, next_p_on - pad)])
-            )
-
-        # Custom post-T U-wave detector on 15 Hz smoothed signal
-        u_lo = t_off_i + s_20ms
-        u_hi = min(t_off_i + s_280ms, next_p_on - s_15ms)
-        if u_hi - u_lo >= s_80ms:
-            u_win = sig_sm[u_lo:u_hi]
-            t_ref = max(abs(T_mV[i]) if np.isfinite(T_mV[i]) else 0.05, 0.03)
-            min_prom = max(0.015, 0.08 * t_ref)
-            max_prom = 0.60 * t_ref
-            pks, props = find_peaks(
-                u_win,
-                prominence=(min_prom, max_prom),
-                width=(s_35ms, s_220ms),
-            )
-            if pks.size > 0:
-                best_k = int(np.argmax(props["prominences"]))
-                u_pk = u_lo + int(pks[best_k])
-                u_on = u_lo + int(props["left_bases"][best_k])
-                u_off = u_lo + int(props["right_bases"][best_k])
-                u_dur = (u_off - u_on) / fs_f * 1000.0
-                if 40.0 <= u_dur <= 260.0:
-                    U_dur_ms[i] = u_dur
-                    u_base = 0.5 * (float(sig_sm[u_on]) + float(sig_sm[u_off]))
-                    U_mV[i] = float(sig_sm[u_pk] - u_base)
+    TP_mV, TP_dur_ms, U_mV, U_dur_ms = _find_tp_and_u(
+        sig_dia, sig_sm, rpeaks, valid_t_off, valid_p_on, T_mV, fs_f
+    )
 
     hyp_idx = np.clip(rpeaks, 0, len(hypnogram) - 1)
     stage_codes = hypnogram[hyp_idx].astype(np.int16)
@@ -772,12 +876,12 @@ def export_ecg_morphology_for_recording(
     return out_csv, len(df), polarity
 
 
-def _export_worker(task: tuple[str, str, bool]) -> tuple[str, Path, int, float]:
+def _export_worker(task: tuple[str, str, bool]) -> ExportSummary:
     edf_name, channel, overwrite = task
     out_csv, n_beats, polarity = export_ecg_morphology_for_recording(
         edf_name, channel=channel, overwrite=overwrite, quiet=True
     )
-    return edf_name, out_csv, n_beats, polarity
+    return ExportSummary(edf_name=edf_name, out_csv=out_csv, n_beats=n_beats, polarity=polarity)
 
 
 def export_all_recordings(
@@ -787,15 +891,25 @@ def export_all_recordings(
     workers: int | None = None,
 ) -> None:
     """Exports beat-level ECG morphology CSVs across all (or selected) EDFs."""
-    target_names = resolve_edf_names(files, edf_files)
+    if files:
+        by_stem = {p.stem: p.name for p in edf_files}
+        target_names = [by_stem.get(Path(f).stem, f) for f in files]
+    else:
+        target_names = [p.name for p in sorted(edf_files)]
+
     tasks = [(edf_name, channel, overwrite) for edf_name in target_names]
-    for edf_name, out_csv, n_beats, polarity in iter_parallel(
-        _export_worker, tasks, workers=workers, default_cap=3
-    ):
-        pol_str = f"{polarity:+.0f}" if np.isfinite(polarity) else "skip"
+    n_workers = min(workers if workers is not None else (os.cpu_count() or 1), 3, max(len(tasks), 1))
+    if n_workers > 1:
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            summaries = list(pool.map(_export_worker, tasks))
+    else:
+        summaries = [_export_worker(t) for t in tasks]
+
+    for summary in summaries:
+        pol_str = f"{summary.polarity:+.0f}" if np.isfinite(summary.polarity) else "skip"
         print(
-            f"Saved {n_beats:6d} beats (polarity={pol_str}) from {edf_name} "
-            f"-> {out_csv.relative_to(PROJECT_ROOT)}"
+            f"Saved {summary.n_beats:6d} beats (polarity={pol_str}) from {summary.edf_name} "
+            f"-> {summary.out_csv.relative_to(PROJECT_ROOT)}"
         )
 
 

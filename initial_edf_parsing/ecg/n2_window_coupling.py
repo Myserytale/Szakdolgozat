@@ -23,7 +23,6 @@ from initial_edf_parsing.core.paths import (
     REPORTS_DIR,
     SPINDLES_CSV_DIR as SPINDLE_DIR,
 )
-from initial_edf_parsing.core.plot_caption import n2_window_caption, savefig_with_caption
 from initial_edf_parsing.core.reading_working import (
     contiguous_runs,
     edf_files,
@@ -193,7 +192,8 @@ def _plot_night_correlations(
         fontweight="bold",
     )
     fig.tight_layout(rect=(0, 0, 1, 0.93))
-    savefig_with_caption(fig, path, *n2_window_caption(window_sec), dpi=150)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=150)
     plt.close(fig)
 
 

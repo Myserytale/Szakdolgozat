@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import sys
 import matplotlib
 
@@ -8,10 +9,24 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.signal import welch
 
-from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, PSD_FIG_DIR, savefig_with_caption
+from initial_edf_parsing.core.paths import PSD_FIG_DIR
 from initial_edf_parsing.core.reading_working import load_recording
 from initial_edf_parsing.core.spindle_beatmap import FAST_COLOR, REF_CUTOFF_HZ, SLOW_COLOR
 from initial_edf_parsing.spindles.spindles import load_yasa_spindles_csv
+
+
+@dataclass
+class CleanEpoch:
+    start_sample: int
+    end_sample: int
+    segment: np.ndarray
+
+
+@dataclass
+class SpindleSpan:
+    rel_start_s: float
+    rel_end_s: float
+    freq_hz: float
 
 
 def main() -> None:
@@ -37,7 +52,7 @@ def main() -> None:
     }
 
     stage_psds = {s: [] for s in stages}
-    clean_n2_epochs: list[tuple[int, int, np.ndarray]] = []
+    clean_n2_epochs: list[CleanEpoch] = []
     sample_epochs: dict[str, np.ndarray] = {}
 
     # 3. Extract clean epochs (artefacts == 0) and compute PSDs
@@ -64,23 +79,23 @@ def main() -> None:
                 )
                 stage_psds[name].append(psd)
                 if name == "Stage 2 (N2)":
-                    clean_n2_epochs.append((start, end, segment))
+                    clean_n2_epochs.append(CleanEpoch(start, end, segment))
                 elif name not in sample_epochs:
                     sample_epochs[name] = segment
 
     # Pick a clean 10 s N2 epoch containing the highest-amplitude interior YASA spindle (1..9 s)
     yasa_n2 = load_yasa_spindles_csv(edf_name, fs, allowed_stages={"N2"})
-    best_n2_seg = clean_n2_epochs[0][2] if clean_n2_epochs else None
-    best_n2_sp = None
+    best_n2_seg = clean_n2_epochs[0].segment if clean_n2_epochs else None
+    best_n2_sp: SpindleSpan | None = None
     best_amp = -1.0
-    for s_ep, e_ep, seg in clean_n2_epochs:
+    for ep in clean_n2_epochs:
         for sp in yasa_n2:
-            rel_s = (sp["start"] - s_ep) / fs
-            rel_e = (sp["end"] - s_ep) / fs
+            rel_s = (sp["start"] - ep.start_sample) / fs
+            rel_e = (sp["end"] - ep.start_sample) / fs
             if 1.0 <= rel_s and rel_e <= (epoch_sec - 1.0) and sp["peak_amp"] > best_amp:
                 best_amp = sp["peak_amp"]
-                best_n2_seg = seg
-                best_n2_sp = (rel_s, rel_e, float(sp["freq"]))
+                best_n2_seg = ep.segment
+                best_n2_sp = SpindleSpan(rel_s, rel_e, float(sp["freq"]))
 
     if best_n2_seg is not None:
         ordered_samples = {"Stage 2 (N2)": best_n2_seg}
@@ -154,7 +169,8 @@ def main() -> None:
 
     fig_psd.tight_layout()
     psd_out_path = PSD_FIG_DIR / "psd_stage_comparison.png"
-    savefig_with_caption(fig_psd, psd_out_path, *PLOT_CAPTIONS["psd_stage_comparison"], dpi=150)
+    psd_out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig_psd.savefig(psd_out_path, dpi=150)
     print(f"Saved {psd_out_path}")
 
     # 5. Plot Time-Domain Traces
@@ -169,14 +185,14 @@ def main() -> None:
         for ax, (name, seg) in zip(axes, sample_epochs.items()):
             ax.plot(t, seg, color=colors[name], linewidth=0.85)
             if name == "Stage 2 (N2)" and best_n2_sp is not None:
-                sp_s, sp_e, sp_f = best_n2_sp
-                sp_col = FAST_COLOR if sp_f >= REF_CUTOFF_HZ else SLOW_COLOR
+                sp_col = FAST_COLOR if best_n2_sp.freq_hz >= REF_CUTOFF_HZ else SLOW_COLOR
+                dur_s = best_n2_sp.rel_end_s - best_n2_sp.rel_start_s
                 ax.axvspan(
-                    sp_s,
-                    sp_e,
+                    best_n2_sp.rel_start_s,
+                    best_n2_sp.rel_end_s,
                     color=sp_col,
                     alpha=0.22,
-                    label=f"YASA Spindle ({sp_e - sp_s:.2f} s, {sp_f:.1f} Hz)",
+                    label=f"YASA Spindle ({dur_s:.2f} s, {best_n2_sp.freq_hz:.1f} Hz)",
                 )
                 ax.legend(loc="upper right", fontsize=8.5, framealpha=0.92)
             ax.set_ylim(-100, 100)
@@ -187,7 +203,8 @@ def main() -> None:
         axes[-1].set_xlabel("Time (seconds)")
         fig.tight_layout()
         traces_out_path = PSD_FIG_DIR / "traces_stage_comparison.png"
-        savefig_with_caption(fig, traces_out_path, *PLOT_CAPTIONS["traces_stage_comparison"], dpi=150)
+        traces_out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(traces_out_path, dpi=150)
         print(f"Saved {traces_out_path}")
 
     if "--show" in sys.argv:

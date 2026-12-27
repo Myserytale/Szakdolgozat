@@ -27,11 +27,7 @@ from initial_edf_parsing.core.signals import (
 )
 
 edf_files = sorted(DATA_DIR.glob("*.edf"))
-
-
-def decode_rle(values: np.ndarray, durations: np.ndarray) -> np.ndarray:
-    """Expands run-length encoded pairs (value, duration) into a flat array."""
-    return np.repeat(values, durations)
+_BED_WAKE_CACHE: dict[Path, dict[str, tuple[float, float]]] = {}
 
 
 def read_edf(file_path: Path | str, channels: list[str] | None = None) -> dict:
@@ -110,7 +106,7 @@ def load_hypart(file_path: Path | str) -> tuple[np.ndarray, np.ndarray, list[str
     # 1. Decode Hypnogram
     raw_hyp = lines[0].strip().split(",")
     dur_col_hyp = np.array(raw_hyp[1:], dtype=np.int32).reshape(-1, 2)
-    hypnogram = decode_rle(dur_col_hyp[:, 0], dur_col_hyp[:, 1]).astype(np.int8)
+    hypnogram = np.repeat(dur_col_hyp[:, 0], dur_col_hyp[:, 1]).astype(np.int8)
 
     # 2. Decode Artifact channels
     art_channels = []
@@ -120,7 +116,7 @@ def load_hypart(file_path: Path | str) -> tuple[np.ndarray, np.ndarray, list[str
         parts = line.strip().split(",")
         art_channels.append(parts[0])
         enart = np.array(parts[1:], dtype=np.int32).reshape(-1, 2)
-        art_list.append(decode_rle(enart[:, 0], enart[:, 1]).astype(np.int8))
+        art_list.append(np.repeat(enart[:, 0], enart[:, 1]).astype(np.int8))
 
     artefacts = np.column_stack(art_list)
     return hypnogram, artefacts, art_channels
@@ -410,8 +406,12 @@ def _parse_bed_wake_dt(date_str: str, time_str: str) -> datetime:
 
 def load_bed_wake_windows(csv_path: Path = BED_WAKE_CSV) -> dict[str, tuple[float, float]]:
     """Parses Lights-Off and Lights-On offsets (seconds from recording start) per recording."""
+    resolved = Path(csv_path).resolve()
+    if resolved in _BED_WAKE_CACHE:
+        return dict(_BED_WAKE_CACHE[resolved])
+
     windows: dict[str, tuple[float, float]] = {}
-    for line in Path(csv_path).read_text().splitlines():
+    for line in resolved.read_text().splitlines():
         if not line.strip():
             continue
         parts = line.split(";")
@@ -426,7 +426,8 @@ def load_bed_wake_windows(csv_path: Path = BED_WAKE_CSV) -> dict[str, tuple[floa
             (t_off - t_start).total_seconds(),
             (t_on - t_start).total_seconds(),
         )
-    return windows
+    _BED_WAKE_CACHE[resolved] = windows
+    return dict(windows)
 
 
 def get_sleep_window_sec(stem_or_name: str, csv_path: Path = BED_WAKE_CSV) -> tuple[float, float]:

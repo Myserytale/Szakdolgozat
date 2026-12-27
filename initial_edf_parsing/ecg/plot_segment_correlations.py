@@ -11,7 +11,6 @@ import numpy as np
 import pandas as pd
 from scipy.stats import pearsonr, spearmanr
 
-from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, savefig_with_caption
 from initial_edf_parsing.ecg.ecg import (
     BAND_COLORS,
     FAST_CUTOFF_HZ,
@@ -129,17 +128,19 @@ def main() -> None:
     ax_fd.axvspan(4.75, 5.25, color="#e0e0e0", alpha=0.45, zorder=0, label="SP5 (mid-protocol)")
     ep_rows = []
     for subj in SUBJECT_COLORS:
-        rows = [
-            (
-                subj,
-                int(sp),
-                float(np.average(g["mean_hr_bpm"], weights=g["length"])),
-                float(g["fast_count"].sum() / (g["length"].sum() / 60.0)),
-                float(g["slow_count"].sum() / (g["length"].sum() / 60.0)),
+        rows = []
+        for sp, g in df_n2[df_n2["subject"] == subj].groupby("sp"):
+            dur_min = g["length"].sum() / 60.0
+            rows.append(
+                {
+                    "subj": subj,
+                    "sp": int(sp),
+                    "hr": float(np.average(g["mean_hr_bpm"], weights=g["length"])),
+                    "fast": float(g["fast_count"].sum() / dur_min),
+                    "slow": float(g["slow_count"].sum() / dur_min),
+                }
             )
-            for sp, g in df_n2[df_n2["subject"] == subj].groupby("sp")
-        ]
-        ndf = pd.DataFrame(rows, columns=["subj", "sp", "hr", "fast", "slow"]).sort_values("sp")
+        ndf = pd.DataFrame(rows).sort_values("sp")
         for c in ("hr", "fast", "slow"):
             ndf[f"z_{c}"] = safe_zscore(ndf[c])
         ep_rows.append(ndf)
@@ -172,7 +173,8 @@ def main() -> None:
         fontweight="bold",
     )
     fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.96])
-    savefig_with_caption(fig, OUT_PATH, *PLOT_CAPTIONS["ecg_spindle_segment_correlations"], dpi=150)
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(OUT_PATH, dpi=150)
     print(f"Saved {OUT_PATH}")
     if "--show" in sys.argv:
         plt.show()

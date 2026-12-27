@@ -63,40 +63,43 @@ def compute_band_phase_summary(
 
     for _, rec_df in valid.groupby("recording_id", sort=True):
         pbin = np.clip(np.digitize(rec_df[phase_col], edges) - 1, 0, n_bins - 1)
-        counts = np.bincount(pbin, minlength=n_bins).astype(float)
         has_sp = rec_df["has_spindle"].to_numpy(dtype=float)
         dhr = rec_df[dhr_col].to_numpy(dtype=float)
         sigma = rec_df["sigma_power_uv2"].to_numpy(dtype=float)
 
         base_sp = float(has_sp.mean())
         base_sig = float(sigma.mean())
+        total_seconds = float(len(rec_df))
 
-        occ_pct = 100.0 * counts / float(len(rec_df))
-        dhr_bin = np.where(
-            counts > 0, np.bincount(pbin, weights=dhr, minlength=n_bins) / counts, np.nan
-        )
-        sp_rate_bin = np.where(
-            counts > 0, np.bincount(pbin, weights=has_sp, minlength=n_bins) / counts, np.nan
-        )
-        sp_rel_pct = 100.0 * (sp_rate_bin - base_sp) / base_sp
-
+        occ_pct = np.zeros(n_bins, dtype=float)
+        dhr_bin = np.full(n_bins, np.nan, dtype=float)
+        sp_rel_pct = np.full(n_bins, np.nan, dtype=float)
         sig_rel_pct = np.full(n_bins, np.nan, dtype=float)
-        for b in range(n_bins):
-            vals = sigma[pbin == b]
-            if len(vals) > 0:
-                sig_rel_pct[b] = 100.0 * (np.mean(vals) - base_sig) / base_sig
+
+        bin_masks = [pbin == bin_idx for bin_idx in range(n_bins)]
+        for bin_idx, in_bin in enumerate(bin_masks):
+            n_seconds = int(np.sum(in_bin))
+            occ_pct[bin_idx] = 100.0 * n_seconds / total_seconds
+            if n_seconds == 0:
+                continue
+
+            dhr_bin[bin_idx] = float(np.mean(dhr[in_bin]))
+            bin_spindle_rate = float(np.mean(has_sp[in_bin]))
+            sp_rel_pct[bin_idx] = 100.0 * (bin_spindle_rate - base_sp) / base_sp
+            bin_sigma = float(np.mean(sigma[in_bin]))
+            sig_rel_pct[bin_idx] = 100.0 * (bin_sigma - base_sig) / base_sig
 
         n_len = len(has_sp)
         lo = max(1, min(min_shift_s, n_len // 4))
         hi = n_len - lo
-        rec_null = np.empty((n_surrogates, n_bins), dtype=float)
+        rec_null = np.full((n_surrogates, n_bins), np.nan, dtype=float)
         for k in range(n_surrogates):
             sh = int(rng.integers(lo, hi + 1))
             hs = np.roll(has_sp, sh)
-            rate_k = np.where(
-                counts > 0, np.bincount(pbin, weights=hs, minlength=n_bins) / counts, np.nan
-            )
-            rec_null[k] = 100.0 * (rate_k - base_sp) / base_sp
+            for bin_idx, in_bin in enumerate(bin_masks):
+                if np.any(in_bin):
+                    shifted_rate = float(np.mean(hs[in_bin]))
+                    rec_null[k, bin_idx] = 100.0 * (shifted_rate - base_sp) / base_sp
 
         occ_rows.append(occ_pct)
         dhr_rows.append(dhr_bin)

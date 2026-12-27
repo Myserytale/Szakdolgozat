@@ -2,12 +2,39 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Sequence
 
 import numpy as np
 import pandas as pd
 
 from initial_edf_parsing.core.paths import COUPLING_DATASET_DIR
+
+
+@dataclass(frozen=True)
+class DetrendedSeries:
+    """Detrended and z-scored 1D series with finite-sample mask."""
+
+    values: np.ndarray
+    valid_mask: np.ndarray
+
+
+@dataclass(frozen=True)
+class AlignedBout:
+    """Detrended EEG and cardiac arrays for one contiguous N2 bout."""
+
+    eeg_values: np.ndarray
+    eeg_valid: np.ndarray
+    cardiac_values: np.ndarray
+    cardiac_valid: np.ndarray
+
+
+@dataclass(frozen=True)
+class CCFResult:
+    """Pooled cross-correlation curve and median contributing sample pairs."""
+
+    correlations: np.ndarray
+    median_pairs: int
 
 
 def label_n2_bouts(df: pd.DataFrame, stage_code: int = 2) -> pd.DataFrame:
@@ -43,7 +70,7 @@ def detrend_bout_zscore(
     method: str = "linear",
     ma_bins: int | None = None,
     min_valid: int = 12,
-) -> tuple[np.ndarray, np.ndarray] | None:
+) -> DetrendedSeries | None:
     """Detrends (`linear` or `moving_avg`) and z-scores finite entries; zero-fills NaNs + valid mask."""
     valid = np.isfinite(arr)
     if method == "linear":
@@ -74,7 +101,7 @@ def detrend_bout_zscore(
         return None
     out = np.zeros(len(arr), dtype=float)
     out[valid] = resid / sd
-    return out, valid
+    return DetrendedSeries(values=out, valid_mask=valid)
 
 
 def random_bout_shift(
@@ -89,31 +116,36 @@ def random_bout_shift(
 
 
 def pooled_bout_ccf(
-    prepared_bouts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    prepared_bouts: list[AlignedBout],
     lags: np.ndarray,
     *,
     min_bout_pairs: int = 10,
     min_total_pairs: int = 20,
-) -> tuple[np.ndarray, int]:
+) -> CCFResult:
     """Computes pooled normalized CCF r(lag) = corr(EEG(t), Cardiac(t + lag)) across bouts."""
     num = np.zeros(len(lags), dtype=float)
     ss_x = np.zeros(len(lags), dtype=float)
     ss_y = np.zeros(len(lags), dtype=float)
     n_pairs = np.zeros(len(lags), dtype=int)
 
-    for x, mx, y, my in prepared_bouts:
-        n_len = len(x)
+    for bout in prepared_bouts:
+        n_len = len(bout.eeg_values)
         for li, lag in enumerate(lags):
             if lag >= 0:
                 if lag >= n_len:
                     continue
-                xa, ma = x[: n_len - lag], mx[: n_len - lag]
-                yb, mb = y[lag:], my[lag:]
+                xa = bout.eeg_values[: n_len - lag]
+                ma = bout.eeg_valid[: n_len - lag]
+                yb = bout.cardiac_values[lag:]
+                mb = bout.cardiac_valid[lag:]
             else:
                 if -lag >= n_len:
                     continue
-                xa, ma = x[-lag:], mx[-lag:]
-                yb, mb = y[: n_len + lag], my[: n_len + lag]
+                xa = bout.eeg_values[-lag:]
+                ma = bout.eeg_valid[-lag:]
+                yb = bout.cardiac_values[: n_len + lag]
+                mb = bout.cardiac_valid[: n_len + lag]
+
             joint = ma & mb
             cnt = int(np.sum(joint))
             if cnt < min_bout_pairs:
@@ -129,4 +161,4 @@ def pooled_bout_ccf(
     with np.errstate(divide="ignore", invalid="ignore"):
         r = np.where((denom > 1e-12) & (n_pairs >= min_total_pairs), num / denom, np.nan)
     med_pairs = int(np.median(n_pairs)) if np.any(n_pairs > 0) else 0
-    return r, med_pairs
+    return CCFResult(correlations=r, median_pairs=med_pairs)

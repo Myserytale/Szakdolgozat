@@ -10,7 +10,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, savefig_with_caption
 from initial_edf_parsing.core.reading_working import (
     BED_WAKE_CSV, HYPART_DIR, edf_files, load_bed_wake_windows, load_ecg, load_hypart,
 )
@@ -139,7 +138,8 @@ def main() -> None:
 
     fig.suptitle("Hypnogram–ECG Time-Shifted Cross-Correlation (Mean ± SEM across 14 Nights, Overlap T − |τ|)", fontsize=12.0, fontweight="bold")
     fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.95])
-    savefig_with_caption(fig, OUT_PATH, *PLOT_CAPTIONS["hypnogram_ecg_xcorr"], dpi=150)
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(OUT_PATH, dpi=150)
     print(f"\nSaved {OUT_PATH}")
     if "--show" in sys.argv:
         plt.show()

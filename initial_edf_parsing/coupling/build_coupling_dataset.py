@@ -41,6 +41,7 @@ Notes on signal processing & alignment
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import argparse
 import os
 from pathlib import Path
@@ -52,8 +53,6 @@ import pandas as pd
 from scipy.ndimage import uniform_filter1d
 from scipy.signal import hilbert
 import yasa
-
-from initial_edf_parsing.core.batch import iter_parallel, resolve_edf_names
 
 from initial_edf_parsing.core.constants import (
     DEFAULT_NREM_STAGES,
@@ -878,9 +877,21 @@ def build_all(
     combine: bool = True,
 ) -> None:
     """Runs the coupling dataset builder across all (or selected) EDF recordings."""
-    target_names = resolve_edf_names(files, edf_files)
+    if files:
+        by_stem = {p.stem: p.name for p in edf_files}
+        target_names = [by_stem.get(Path(f).stem, f) for f in files]
+    else:
+        target_names = [p.name for p in sorted(edf_files)]
+
     tasks = [(fn, channels, ts_channel, stages, overwrite) for fn in target_names]
-    for s in iter_parallel(_worker, tasks, workers=workers, default_cap=4):
+    n_workers = min(workers if workers is not None else (os.cpu_count() or 1), 4, max(len(tasks), 1))
+    if n_workers > 1:
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            summaries = list(pool.map(_worker, tasks))
+    else:
+        summaries = [_worker(t) for t in tasks]
+
+    for s in summaries:
         if s.get("skipped"):
             print(f"{s['recording_id']:10s} | skipped (exists)")
         else:

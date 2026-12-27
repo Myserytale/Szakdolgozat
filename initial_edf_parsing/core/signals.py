@@ -3,22 +3,44 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 import numpy as np
 import pyedflib
 from scipy.signal import butter, hilbert, sosfiltfilt
 
 
-def contiguous_runs(mask: np.ndarray, min_len: int = 1) -> list[tuple[int, int]]:
-    """Returns half-open (start, end) runs where boolean `mask` is True with length >= `min_len`."""
+class RunSpan(NamedTuple):
+    """Half-open [start, end) sample-index span of a contiguous True run."""
+
+    start: int
+    end: int
+
+
+class GapFillResult(NamedTuple):
+    """1D signal after short-gap linear interpolation and its updated validity mask."""
+
+    filled: np.ndarray
+    valid_mask: np.ndarray
+
+
+class CircularSummary(NamedTuple):
+    """Circular phase-locking summary: preferred angle (deg), MVL, and up-state %."""
+
+    pref_deg: float
+    mvl: float
+    upstate_pct: float
+
+
+def contiguous_runs(mask: np.ndarray, min_len: int = 1) -> list[RunSpan]:
+    """Returns half-open RunSpan(start, end) runs where `mask` is True with length >= `min_len`."""
     arr = np.asarray(mask, dtype=bool)
     if arr.size == 0:
         return []
     edges = np.diff(np.concatenate(([False], arr, [False])).astype(np.int8))
     starts = np.flatnonzero(edges == 1)
     ends = np.flatnonzero(edges == -1)
-    return [(int(s), int(e)) for s, e in zip(starts, ends) if (e - s) >= min_len]
+    return [RunSpan(int(s), int(e)) for s, e in zip(starts, ends) if (e - s) >= min_len]
 
 
 def rolling_nanmean(arr: np.ndarray, win: int = 5) -> np.ndarray:
@@ -53,22 +75,22 @@ def interpolate_short_gaps(
 def interpolate_short_nan_gaps_1d(
     arr: np.ndarray,
     max_gap_samples: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Linearly fills NaN gaps up to `max_gap_samples`; returns `(filled, valid_mask)`."""
+) -> GapFillResult:
+    """Linearly fills NaN gaps up to `max_gap_samples`; returns GapFillResult(filled, valid_mask)."""
     x = np.asarray(arr, dtype=np.float64)
     n = len(x)
     finite = np.isfinite(x)
     if not np.any(finite):
-        return np.zeros(n, dtype=np.float64), np.zeros(n, dtype=bool)
+        return GapFillResult(np.zeros(n, dtype=np.float64), np.zeros(n, dtype=bool))
 
     valid = finite.copy()
-    for s, e in contiguous_runs(~finite, min_len=1):
-        if s > 0 and e < n and (e - s) <= max_gap_samples:
-            valid[s:e] = True
+    for span in contiguous_runs(~finite, min_len=1):
+        if span.start > 0 and span.end < n and (span.end - span.start) <= max_gap_samples:
+            valid[span.start : span.end] = True
 
     idx = np.arange(n)
     filled = np.interp(idx, idx[finite], x[finite])
-    return filled, valid
+    return GapFillResult(filled, valid)
 
 
 def bandpass_sos(
@@ -131,14 +153,14 @@ def rayleigh_stats(phases: np.ndarray) -> dict:
     }
 
 
-def circular_summary(phases_rad: np.ndarray) -> tuple[float, float, float]:
-    """Returns `(pref_deg, mvl, upstate_pct)` for an array of phases in radians."""
+def circular_summary(phases_rad: np.ndarray) -> CircularSummary:
+    """Returns CircularSummary(pref_deg, mvl, upstate_pct) for phases in radians."""
     ph = phases_rad[np.isfinite(phases_rad)]
     if ph.size == 0:
-        return np.nan, np.nan, np.nan
+        return CircularSummary(np.nan, np.nan, np.nan)
     z = np.mean(np.exp(1j * ph))
-    return (
-        round(float(np.degrees(np.angle(z))), 2),
-        round(float(np.abs(z)), 4),
-        round(float(np.mean(np.cos(ph) >= 0.0) * 100.0), 2),
+    return CircularSummary(
+        pref_deg=round(float(np.degrees(np.angle(z))), 2),
+        mvl=round(float(np.abs(z)), 4),
+        upstate_pct=round(float(np.mean(np.cos(ph) >= 0.0) * 100.0), 2),
     )

@@ -24,12 +24,7 @@ from scipy.signal import butter, hilbert, sosfiltfilt
 from scipy.stats import pearsonr
 import yasa
 
-from initial_edf_parsing.core.paths import REPORTS_DIR
-from initial_edf_parsing.core.plot_caption import (
-    PLOT_CAPTIONS,
-    SPINDLES_FIG_DIR,
-    savefig_with_caption,
-)
+from initial_edf_parsing.core.paths import REPORTS_DIR, SPINDLES_FIG_DIR
 from initial_edf_parsing.core.reading_working import load_recording
 from initial_edf_parsing.spindles.spindles import (
     create_spindle_mask,
@@ -617,7 +612,8 @@ def plot_spindle_comparison_figure(
     )
     fig.subplots_adjust(left=0.06, right=0.98, top=0.88, bottom=0.10)
     target_path = out_path or (SPINDLES_FIG_DIR / "spindle_comparison_yasa.png")
-    savefig_with_caption(fig, target_path, *PLOT_CAPTIONS["spindle_comparison_yasa"], dpi=150)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(target_path, dpi=150)
     if "--show" in sys.argv:
         plt.show()
     plt.close(fig)

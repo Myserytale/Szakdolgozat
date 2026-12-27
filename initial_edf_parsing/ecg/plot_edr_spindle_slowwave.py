@@ -1,5 +1,6 @@
 """ECG-Derived Respiration (Zero bpm Used): Spindle Phase-Locking & Slow-Wave Coupling Across 14 EDFs."""
 
+from dataclasses import dataclass
 import sys
 
 import matplotlib
@@ -13,7 +14,6 @@ import pandas as pd
 from scipy.stats import pearsonr
 
 from initial_edf_parsing.core.paths import REPORTS_DIR
-from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, savefig_with_caption
 from initial_edf_parsing.ecg.ecg import (
     AASM_STAGE_ORDER,
     BAND_COLORS,
@@ -30,12 +30,22 @@ OUT_SWA_PATH = OUT_FIG_DIR / "ecg_edr_swa_coupling.png"
 OUT_CSV_PATH = REPORTS_DIR / "ecg_edr_spindle_slowwave_summary.csv"
 
 
-def _partial_corr(x: np.ndarray, y: np.ndarray, cov: np.ndarray) -> tuple[float, float, np.ndarray, np.ndarray]:
-    """Removes linear effect of `cov` from both `x` and `y` and returns (r, p, res_x, res_y)."""
+@dataclass(frozen=True)
+class PartialCorrResult:
+    """Linearly residualized correlation and residual arrays."""
+
+    r: float
+    p: float
+    res_x: np.ndarray
+    res_y: np.ndarray
+
+
+def _partial_corr(x: np.ndarray, y: np.ndarray, cov: np.ndarray) -> PartialCorrResult:
+    """Removes linear effect of `cov` from both `x` and `y`."""
     rx = x - np.polyval(np.polyfit(cov, x, 1), cov)
     ry = y - np.polyval(np.polyfit(cov, y, 1), cov)
     r, p = pearsonr(rx, ry)
-    return float(r), float(p), rx, ry
+    return PartialCorrResult(r=float(r), p=float(p), res_x=rx, res_y=ry)
 
 
 def build_summary_df(res: dict) -> pd.DataFrame:
@@ -77,7 +87,7 @@ def build_summary_df(res: dict) -> pd.DataFrame:
         )
 
     r_raw, p_raw = pearsonr(ep_df["zn_resp_reg"], ep_df["zn_log_swa"])
-    r_part, p_part, _, _ = _partial_corr(
+    part = _partial_corr(
         ep_df["zn_resp_reg"].to_numpy(float),
         ep_df["zn_log_swa"].to_numpy(float),
         ep_df["zn_hr"].to_numpy(float),
@@ -89,8 +99,8 @@ def build_summary_df(res: dict) -> pd.DataFrame:
             "n": int(len(ep_df)),
             "r_raw": float(r_raw),
             "p_raw": float(p_raw),
-            "partial_r_const_bpm": r_part,
-            "partial_p_const_bpm": p_part,
+            "partial_r_const_bpm": part.r,
+            "partial_p_const_bpm": part.p,
         }
     )
     return pd.DataFrame(rows)
@@ -302,15 +312,15 @@ def plot_panel_d(ax: plt.Axes, res: dict) -> None:
     z_hr = ep_df["zn_hr"].to_numpy(float)
 
     r_obs, p_obs = pearsonr(x_raw, z_swa)
-    r_part, p_part, rx, ry_d = _partial_corr(x_raw, y_raw, z_hr)
-    _, _, _, ry_z = _partial_corr(x_raw, z_swa, z_hr)
-    r_part_z, p_part_z = pearsonr(rx, ry_z)
+    part_delta = _partial_corr(x_raw, y_raw, z_hr)
+    part_z = _partial_corr(x_raw, z_swa, z_hr)
+    r_part_z, p_part_z = pearsonr(part_delta.res_x, part_z.res_y)
 
     ax.scatter(x_raw, y_raw, color="#64748b", s=6, alpha=0.07, edgecolors="none", zorder=1)
     ax.axhline(0.0, color="#64748b", ls=":", lw=1.0, zorder=2)
 
     x1, y1, ci1 = _decile_curve(x_raw, y_raw, n_bins=10)
-    x2, y2, ci2 = _decile_curve(rx, ry_d, n_bins=10)
+    x2, y2, ci2 = _decile_curve(part_delta.res_x, part_delta.res_y, n_bins=10)
 
     ax.errorbar(
         x1,
@@ -375,7 +385,8 @@ def main() -> None:
     plot_panel_b(ax_b, res)
     fig1.suptitle("ECG-Derived Breathing (Zero bpm Used) Locks Fast Spindles (14 EDFs)", fontsize=12.2, fontweight="bold")
     fig1.subplots_adjust(left=0.07, right=0.97, top=0.88, bottom=0.12)
-    savefig_with_caption(fig1, OUT_PHASE_PATH, *PLOT_CAPTIONS["ecg_edr_spindle_phase"], dpi=160)
+    OUT_PHASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fig1.savefig(OUT_PHASE_PATH, dpi=160)
     print(f"\nSaved figure: {OUT_PHASE_PATH}")
 
     fig2, (ax_c, ax_d) = plt.subplots(1, 2, figsize=(13.2, 5.2))
@@ -383,7 +394,8 @@ def main() -> None:
     plot_panel_d(ax_d, res)
     fig2.suptitle("ECG Breathing Steadiness Separates Stages & Tracks Slow-Wave Depth (14 EDFs)", fontsize=12.2, fontweight="bold")
     fig2.tight_layout(rect=[0, 0, 1, 0.94])
-    savefig_with_caption(fig2, OUT_SWA_PATH, *PLOT_CAPTIONS["ecg_edr_swa_coupling"], dpi=160)
+    OUT_SWA_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fig2.savefig(OUT_SWA_PATH, dpi=160)
     print(f"Saved figure: {OUT_SWA_PATH}")
     if "--show" in sys.argv:
         plt.show()

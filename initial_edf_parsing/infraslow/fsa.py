@@ -15,7 +15,7 @@ if __name__ == "__main__" and "--show" not in sys.argv:
 import matplotlib.pyplot as plt
 import numpy as np
 
-from initial_edf_parsing.core.plot_caption import INFRASLOW_FIG_DIR, PLOT_CAPTIONS, savefig_with_caption
+from initial_edf_parsing.core.paths import INFRASLOW_FIG_DIR
 from initial_edf_parsing.core.reading_working import edf_files, load_recording
 from initial_edf_parsing.infraslow.infraslow import compute_eip
 from initial_edf_parsing.spindles.spindles import detect_yasa_spindles
@@ -114,7 +114,8 @@ def main() -> None:
 
     fig.tight_layout()
     out_path = INFRASLOW_FIG_DIR / "fig5_reproduction.png"
-    savefig_with_caption(fig, out_path, *PLOT_CAPTIONS["fig5_reproduction"], dpi=150)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
     print(f"Saved {out_path}")
     if "--show" in sys.argv:
         plt.show()

@@ -10,7 +10,6 @@ if "--show" not in sys.argv:
 import matplotlib.pyplot as plt
 import numpy as np
 
-from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, savefig_with_caption
 from initial_edf_parsing.ecg.ecg import BAND_COLORS, OUT_FIG_DIR, compute_micro_and_infraslow
 
 FS_GRID = 4.0
@@ -93,9 +92,8 @@ def main() -> None:
         fontweight="bold",
     )
     fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
-    savefig_with_caption(
-        fig, OUT_PATH, *PLOT_CAPTIONS["ecg_spindle_micro_and_infraslow"], dpi=160
-    )
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(OUT_PATH, dpi=160)
     print(f"Saved {OUT_PATH}")
     if "--show" in sys.argv:
         plt.show()

@@ -11,7 +11,6 @@ if "--show" not in sys.argv:
 import matplotlib.pyplot as plt
 import numpy as np
 
-from initial_edf_parsing.core.plot_caption import savefig_with_caption, windowed_xcorr_caption
 from initial_edf_parsing.core.reading_working import (
     BED_WAKE_CSV, HYPART_DIR, STAGE_TO_HYP_Y, edf_files, load_bed_wake_windows, load_ecg, load_hypart, plot_hypnogram_step,
 )
@@ -206,7 +205,8 @@ def plot_recording_windowed_xcorr(
     cb.set_label("Cross-Correlation r(t, τ)")
 
     fig.subplots_adjust(left=0.12, right=0.91, top=0.91, bottom=0.14, hspace=0.08)
-    savefig_with_caption(fig, out_path, *windowed_xcorr_caption(stem, window_min, step_sec, derivative=derivative), dpi=150)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
 
     idx0 = int(np.argmin(np.abs(lags)))
     r0 = corr_map[idx0]

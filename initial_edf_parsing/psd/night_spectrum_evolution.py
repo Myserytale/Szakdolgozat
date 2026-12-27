@@ -21,7 +21,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.signal import welch
 
-from initial_edf_parsing.core.plot_caption import NIGHT_EVOL_FIG_DIR, PLOT_CAPTIONS, savefig_with_caption
+from initial_edf_parsing.core.paths import NIGHT_EVOL_FIG_DIR, SLOW_WAVES_CSV_DIR
 from initial_edf_parsing.core.reading_working import (
     get_sleep_window_sec,
     interpolate_short_gaps,
@@ -30,7 +30,6 @@ from initial_edf_parsing.core.reading_working import (
     rolling_nanmean,
 )
 from initial_edf_parsing.core.datasets import load_slow_wave_df
-from initial_edf_parsing.core.paths import SLOW_WAVES_CSV_DIR
 from initial_edf_parsing.core.spindle_beatmap import plot_spindle_raster
 from initial_edf_parsing.psd.export_slow_waves_csv import export_slow_waves_for_recording
 from initial_edf_parsing.spindles.export_spindles_csv import export_spindles_for_recording
@@ -284,7 +283,8 @@ def main() -> None:
 
     out_path = NIGHT_EVOL_FIG_DIR / "night_spectrum_evolution.png"
     fig.subplots_adjust(left=0.07, right=0.92, top=0.95, bottom=0.06)
-    savefig_with_caption(fig, out_path, *PLOT_CAPTIONS["night_spectrum_evolution"], dpi=150)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
     print(f"Saved figure to {out_path}")
 
     if "--show" in sys.argv:

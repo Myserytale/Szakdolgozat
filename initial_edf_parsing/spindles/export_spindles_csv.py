@@ -9,11 +9,12 @@ Columns: start_s, end_s, length_s, sleep_stage, amplitude_uV, frequency_Hz, n_ch
 """
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import csv
+from dataclasses import dataclass
 import os
 from pathlib import Path
 
-from initial_edf_parsing.core.batch import iter_parallel
 from initial_edf_parsing.core.reading_working import (
     EEG_CHANNELS,
     edf_files,
@@ -115,28 +116,51 @@ def export_spindles_for_recording(
     return out_csv
 
 
-def _export_one_edf_worker(task: tuple) -> tuple[str, Path, int, int | None]:
+@dataclass
+class SpindleExportTask:
+    edf_name: str
+    channel: str
+    stages: tuple[int, ...]
+    freq_sp: tuple[float, float]
+    multichannel: bool
+    min_channels: int
+    overwrite: bool
+
+
+@dataclass
+class SpindleExportResult:
+    edf_name: str
+    out_csv: Path
+    n_total: int
+    n_ge5: int | None
+
+
+def _export_one_edf_worker(task: SpindleExportTask) -> SpindleExportResult:
     """Picklable worker wrapper for parallel EDF CSV export."""
-    edf_name, channel, stages, freq_sp, multichannel, min_channels, overwrite = task
     out_csv = export_spindles_for_recording(
-        edf_name,
-        channel=channel,
-        stages=stages,
-        freq_sp=freq_sp,
-        multichannel=multichannel,
-        min_channels=min_channels,
-        overwrite=overwrite,
+        task.edf_name,
+        channel=task.channel,
+        stages=task.stages,
+        freq_sp=task.freq_sp,
+        multichannel=task.multichannel,
+        min_channels=task.min_channels,
+        overwrite=task.overwrite,
         quiet=True,
     )
     with open(out_csv, "r", newline="") as f:
         rows = list(csv.DictReader(f))
-    n_tot = len(rows)
+    n_total = len(rows)
     n_ge5 = (
         sum(1 for r in rows if int(r.get("n_channels") or 1) >= 5)
-        if multichannel
+        if task.multichannel
         else None
     )
-    return edf_name, out_csv, n_tot, n_ge5
+    return SpindleExportResult(
+        edf_name=task.edf_name,
+        out_csv=out_csv,
+        n_total=n_total,
+        n_ge5=n_ge5,
+    )
 
 
 def export_all_recordings(
@@ -150,29 +174,34 @@ def export_all_recordings(
 ) -> None:
     """Exports YASA spindle CSVs across all recordings in DATA_DIR."""
     tasks = [
-        (
-            edf_path.name,
-            channel,
-            stages,
-            freq_sp,
-            multichannel,
-            min_channels,
-            overwrite,
+        SpindleExportTask(
+            edf_name=edf_path.name,
+            channel=channel,
+            stages=stages,
+            freq_sp=freq_sp,
+            multichannel=multichannel,
+            min_channels=min_channels,
+            overwrite=overwrite,
         )
         for edf_path in edf_files
     ]
-    for edf_name, out_csv, n_tot, n_ge5 in iter_parallel(
-        _export_one_edf_worker, tasks, workers=workers, default_cap=6
-    ):
-        rel_path = out_csv.relative_to(SPINDLES_CSV_DIR.parent)
-        if n_ge5 is not None:
+    n_workers = min(6, os.cpu_count() or 1) if workers is None else max(1, int(workers))
+    if n_workers <= 1 or len(tasks) <= 1:
+        results = [_export_one_edf_worker(task) for task in tasks]
+    else:
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            results = list(pool.map(_export_one_edf_worker, tasks))
+
+    for res in results:
+        rel_path = res.out_csv.relative_to(SPINDLES_CSV_DIR.parent)
+        if res.n_ge5 is not None:
             print(
-                f"Saved {n_tot:4d} YASA spindles ({n_ge5:3d} in >=5 ch) "
-                f"from {edf_name} ({channel}) -> {rel_path}"
+                f"Saved {res.n_total:4d} YASA spindles ({res.n_ge5:3d} in >=5 ch) "
+                f"from {res.edf_name} ({channel}) -> {rel_path}"
             )
         else:
             print(
-                f"Saved {n_tot:4d} YASA spindles from {edf_name} ({channel}) -> {rel_path}"
+                f"Saved {res.n_total:4d} YASA spindles from {res.edf_name} ({channel}) -> {rel_path}"
             )
 
 

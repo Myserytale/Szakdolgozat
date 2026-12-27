@@ -15,7 +15,6 @@ import pandas as pd
 from scipy.stats import f_oneway, spearmanr
 
 from initial_edf_parsing.core.paths import REPORTS_DIR
-from initial_edf_parsing.core.plot_caption import PLOT_CAPTIONS, savefig_with_caption
 from initial_edf_parsing.ecg.ecg import (
     AASM_STAGE_ORDER,
     NORM_METRICS,
@@ -257,9 +256,8 @@ def main() -> None:
     )
     fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
 
-    savefig_with_caption(
-        fig, OUT_FIG_PATH, *PLOT_CAPTIONS["ecg_hypnogram_per_night_normalization"], dpi=160
-    )
+    OUT_FIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(OUT_FIG_PATH, dpi=160)
     print(f"\nSaved figure: {OUT_FIG_PATH}")
     if "--show" in sys.argv:
         plt.show()
