@@ -485,24 +485,18 @@ def plot_slow_ecg_phase_figure1(
 
         n_tot = len(effects)
         n_dir_all = sum(c[0] for c in subj_counts.values())
-        n_surr_sig = sum(1 for e in effects if e.p_surr < 0.05)
 
         if not is_ulf:
             ax_prf.set_xlim(-22.0, 34.0)
-            badge_x, badge_ha = 0.03, "left"
-            dir_word = "higher at HR peak"
+            badge_x, badge_ha = 0.04, "left"
+            dir_word = "higher at peak"
         else:
             ax_prf.set_xlim(-56.0, 44.0)
-            badge_x, badge_ha = 0.97, "right"
-            dir_word = "lower at HR peak"
+            badge_x, badge_ha = 0.96, "right"
+            dir_word = "lower at peak"
 
-        badge_text = (
-            f"{n_dir_all}/{n_tot} nights {dir_word}\n"
-            f"Median: {med_diff:+.1f}%  ({_format_p(w_p)})\n"
-            f"BB0008: {subj_counts['BB0008'][0]}/{subj_counts['BB0008'][1]}  |  "
-            f"BB0009: {subj_counts['BB0009'][0]}/{subj_counts['BB0009'][1]}\n"
-            f"{n_surr_sig}/{n_tot} nights singly p < 0.05"
-        )
+        # Compact 2-line stat badge (filled/hollow subject dots already show per-subject consistency)
+        badge_text = f"{n_dir_all}/{n_tot} {dir_word}\n{med_diff:+.1f}% ({_format_p(w_p)})"
         ax_prf.text(
             badge_x,
             0.50,
@@ -510,19 +504,20 @@ def plot_slow_ecg_phase_figure1(
             transform=ax_prf.transAxes,
             ha=badge_ha,
             va="center",
-            fontsize=8.3,
-            bbox={"facecolor": "white", "edgecolor": "#cbd5e1", "boxstyle": "round,pad=0.32", "alpha": 0.94},
+            fontsize=8.5,
+            bbox={"facecolor": "white", "edgecolor": "#cbd5e1", "boxstyle": "round,pad=0.30", "alpha": 0.94},
             zorder=6,
         )
 
         ax_prf.set_ylim(-0.55, 1.55)
         ax_prf.set_yticks([0.0, 1.0])
-        ax_prf.set_yticklabels(["BB0009\n(7 nights)", "BB0008\n(7 nights)"], fontsize=8.8)
+        ax_prf.set_yticklabels(["BB0009", "BB0008"], fontsize=9.0, fontweight="bold")
         if col_idx == 1:
             plt.setp(ax_prf.get_yticklabels(), visible=False)
         ax_prf.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0f}%"))
         ax_prf.set_xlabel("HR Peak half minus Low-HR half (% of N2 mean)")
-        ax_prf.set_title("Per-night proof (1 dot = 1 night)", loc="left", fontsize=9.6, fontweight="bold", pad=6)
+        if col_idx == 0:
+            ax_prf.set_title("Per-night effect", loc="left", fontsize=9.8, fontweight="bold", pad=6)
         ax_prf.grid(axis="x", alpha=0.22)
         ax_prf.spines[["top", "right"]].set_visible(False)
 
@@ -530,18 +525,18 @@ def plot_slow_ecg_phase_figure1(
     ax_mod_l.set_ylim(-38.0, 30.0)
 
     fig.suptitle(
-        "At ~50 s HR peaks, spindles rise (+16%); at slow 5–55 min HR peaks, they dip (−18%)",
-        fontsize=12.4,
+        "Spindles rise at ~50 s HR peaks, but dip at slow 5–55 min HR peaks",
+        fontsize=12.6,
         fontweight="bold",
         y=0.985,
     )
     fig.text(
         0.5,
         0.945,
-        "14 nights (2 subjects, clean N2)  |  Normalized for N2 time in each phase slice  |  Gray band = 95% chance range",
+        "14 nights · 2 subjects · clean N2",
         ha="center",
         va="center",
-        fontsize=9.0,
+        fontsize=9.2,
         color="0.32",
     )
 
@@ -560,12 +555,12 @@ def plot_slow_ecg_phase_figure1(
         Line2D([0], [0], marker="o", color="none", markerfacecolor="white", markeredgecolor="#475569", markeredgewidth=1.4, markersize=6.5),
     ]
     labels = [
-        "Heart rate (Δ bpm, median & IQR)",
-        "Spindle rate (%, median & IQR)",
-        "C3 sigma power (11–16 Hz, median)",
-        "95% chance band (shifted)",
-        "Night: p < 0.05",
-        "Night: p ≥ 0.05",
+        "Heart rate (Δ bpm, med & IQR)",
+        "Spindle rate (%, med & IQR)",
+        "C3 sigma (11–16 Hz)",
+        "95% chance band",
+        "Filled = p < 0.05",
+        "Hollow = n.s.",
     ]
     fig.legend(
         handles=handles,

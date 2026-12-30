@@ -576,16 +576,13 @@ def plot_main_result_figure(
         bbox={"facecolor": "white", "edgecolor": "#fca5a5", "boxstyle": "round,pad=0.25", "alpha": 0.94},
         zorder=6,
     )
-    ax_b.text(-28.5, -0.88, "95% chance band", fontsize=8.0, color="0.42", va="bottom", ha="left")
-    ax_b.text(28.5, 1.24, "Dashed orange = avg C3 sigma burst", fontsize=7.9, color=c_sig, fontweight="bold", va="top", ha="right")
-
     ax_b.set_xlim(-BURST_HALF_WIN_S, BURST_HALF_WIN_S)
     ax_b.set_xticks(np.arange(-BURST_HALF_WIN_S, BURST_HALF_WIN_S + 1, 10))
     ax_b.set_ylim(-1.12, 1.38)
     ax_b.set_xlabel("Seconds from spindle burst peak (0 s = burst)")
     ax_b.set_ylabel("Heart-rate change (Δ bpm)", color=c_hr, fontweight="bold")
     ax_b.set_title(
-        f"B. Average heart-rate wave around N2 spindle bursts (n = {total_bursts:,} bursts)",
+        "B. Average heart-rate wave around N2 spindle bursts",
         loc="left", fontsize=10.1, fontweight="bold", color="0.12", pad=8,
     )
     ax_b.grid(alpha=0.22)
@@ -637,23 +634,19 @@ def plot_main_result_figure(
     n_rise_pos = sum(1 for n in nights if n.rise_bpm > 0)
     n_fall_neg = sum(1 for n in nights if n.fall_bpm < 0)
     n_tot = len(nights)
-    bb8_rise = sum(1 for n in nights if n.subject_id == "BB0008" and n.rise_bpm > 0)
-    bb9_rise = sum(1 for n in nights if n.subject_id == "BB0009" and n.rise_bpm > 0)
-    bb8_fall = sum(1 for n in nights if n.subject_id == "BB0008" and n.fall_bpm < 0)
-    bb9_fall = sum(1 for n in nights if n.subject_id == "BB0009" and n.fall_bpm < 0)
 
-    # Place plain-English proof badges in the empty side of each row
+    # Compact 2-line stat badges in the empty side of each row
     ax_c.text(
-        0.03, 0.76,
-        f"{n_rise_pos}/{n_tot} nights rise\nMedian: {rise_med:+.2f} bpm ({_format_p(rise_p)})\nBB0008: {bb8_rise}/7  |  BB0009: {bb9_rise}/7",
-        transform=ax_c.transAxes, ha="left", va="center", fontsize=8.1,
+        0.04, 0.76,
+        f"{n_rise_pos}/{n_tot} nights rise\n{rise_med:+.2f} bpm ({_format_p(rise_p)})",
+        transform=ax_c.transAxes, ha="left", va="center", fontsize=8.4,
         bbox={"facecolor": "white", "edgecolor": "#cbd5e1", "boxstyle": "round,pad=0.28", "alpha": 0.94},
         zorder=6,
     )
     ax_c.text(
-        0.97, 0.24,
-        f"{n_fall_neg}/{n_tot} nights drop\nMedian: {fall_med:+.2f} bpm ({_format_p(fall_p)})\nBB0008: {bb8_fall}/7  |  BB0009: {bb9_fall}/7",
-        transform=ax_c.transAxes, ha="right", va="center", fontsize=8.1,
+        0.96, 0.24,
+        f"{n_fall_neg}/{n_tot} nights drop\n{fall_med:+.2f} bpm ({_format_p(fall_p)})",
+        transform=ax_c.transAxes, ha="right", va="center", fontsize=8.4,
         bbox={"facecolor": "white", "edgecolor": "#cbd5e1", "boxstyle": "round,pad=0.28", "alpha": 0.94},
         zorder=6,
     )
@@ -663,7 +656,7 @@ def plot_main_result_figure(
     ax_c.set_yticks([0.0, 1.0])
     ax_c.set_yticklabels(["Drop after burst\n(0 → +8 s)", "Rise into burst\n(−17 → 0 s)"], fontsize=8.8, fontweight="bold")
     ax_c.set_xlabel("Heart-rate change per night (Δ bpm)")
-    ax_c.set_title("C. Every night shows the rise & drop (1 dot = 1 night)", loc="left", fontsize=10.1, fontweight="bold", color="0.12", pad=8)
+    ax_c.set_title("C. Per-night HR change", loc="left", fontsize=10.1, fontweight="bold", color="0.12", pad=8)
     ax_c.grid(axis="x", alpha=0.22)
     ax_c.spines[["top", "right"]].set_visible(False)
 
@@ -677,7 +670,7 @@ def plot_main_result_figure(
     fig.text(
         0.5,
         0.944,
-        f"{total_bursts:,} clean N2 sigma bursts across {n_tot} nights (2 subjects)  |  14-night median & IQR vs. 95% chance band",
+        f"{total_bursts:,} clean N2 sigma bursts · {n_tot} nights (2 subjects)",
         ha="center",
         va="center",
         fontsize=9.2,
